@@ -1,7 +1,7 @@
 # TinyASR streaming experiment
 
-VoiceTuT starts a local TinyASR helper when it finds all three files in its application
-support directory. The helper receives audio during recording and returns the final
+Choose TinyASR or Whisper in the speech recognition settings. If no choice has been
+saved yet, VoiceTuT selects TinyASR when all three local helper files are present. The helper receives audio during recording and returns the final
 text when recording stops. A missing, failed, or empty helper result uses Whisper.
 This experiment starts recognition in Russian. It is available on macOS with a local
 helper and does not require a Telegram account.

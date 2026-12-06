@@ -59,7 +59,7 @@ final class Recorder {
     private var meter = PeakMeter()
 
     /// A nil device uses the system microphone.
-    func start(deviceID: AudioDeviceID? = nil) -> Bool {
+    func start(deviceID: AudioDeviceID? = nil, useTinyASR: Bool) -> Bool {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString)
             .appendingPathExtension("wav")
@@ -67,7 +67,7 @@ final class Recorder {
         let meter = PeakMeter()
         self.meter = meter
 
-        let streaming = StreamingRecognition.startIfInstalled()
+        let streaming = useTinyASR ? StreamingRecognition.startIfInstalled() : nil
         recognition = streaming
         guard deviceID != nil || streaming != nil else {
             // Обычный путь — синхронный, быстрый, безопасный.

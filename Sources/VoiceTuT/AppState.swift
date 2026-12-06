@@ -149,7 +149,8 @@ final class AppState: ObservableObject {
         if shiftHeldAtStart { log("⇧ Shift зажат — полировка пропущена для этой диктовки") }
 
         let (devID, devLabel) = resolveInputDevice()
-        guard recorder.start(deviceID: devID) else {
+        let useTinyASR = ModelManager.shared.recognitionEngine == .tinyASR
+        guard recorder.start(deviceID: devID, useTinyASR: useTinyASR) else {
             Pill.shared.showError("Ошибка аудио")
             log("❌ Не удалось запустить запись")
             return
@@ -218,9 +219,13 @@ final class AppState: ObservableObject {
                     recording.recognition?.cancel()
                     raw = nil
                 } else if let streamed = await recording.recognition?.finish() {
+                    await MainActor.run { self.log("Распознавание завершено · TinyASR") }
                     raw = streamed
                 } else {
                     raw = await Whisper.run(wav: recording.url, initialPrompt: whisperPrompt)
+                    if raw != nil {
+                        await MainActor.run { self.log("Распознавание завершено · Whisper") }
+                    }
                 }
             } else {
                 recording.recognition?.cancel()

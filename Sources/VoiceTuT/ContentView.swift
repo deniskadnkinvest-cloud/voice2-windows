@@ -778,7 +778,7 @@ struct EditHistorySheet: View {
     }
 }
 
-// MARK: - Model section — выбор и скачивание модели Whisper
+// MARK: - Speech recognition settings
 
 struct ModelSection: View {
     @ObservedObject private var manager = ModelManager.shared
@@ -786,8 +786,28 @@ struct ModelSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            Text("Движок распознавания")
+                .font(.system(size: 12, weight: .semibold))
+            Picker("Движок распознавания", selection: Binding(
+                get: { manager.recognitionEngine },
+                set: { manager.setRecognitionEngine($0) }
+            )) {
+                Text("TinyASR").tag(ModelManager.RecognitionEngine.tinyASR)
+                Text("Whisper").tag(ModelManager.RecognitionEngine.whisper)
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+
+            if manager.recognitionEngine == .tinyASR {
+                Text(StreamingRecognition.isInstalled
+                     ? "Распознаёт во время записи. Whisper подхватит запись при сбое."
+                     : "TinyASR не установлен. Диктовка использует Whisper.")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+
             HStack {
-                Text("Модель распознавания")
+                Text(manager.recognitionEngine == .tinyASR ? "Запасная модель Whisper" : "Модель Whisper")
                     .font(.system(size: 12, weight: .semibold))
                 Spacer()
                 if manager.isDownloading, let m = manager.downloadingModel {

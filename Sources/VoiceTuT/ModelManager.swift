@@ -19,6 +19,11 @@ import Combine
 final class ModelManager: ObservableObject {
     static let shared = ModelManager()
 
+    enum RecognitionEngine: String {
+        case tinyASR
+        case whisper
+    }
+
     enum Model: String, CaseIterable, Identifiable, Codable {
         case small         = "ggml-small.bin"
         case largeV3Turbo  = "ggml-large-v3-turbo.bin"
@@ -69,6 +74,7 @@ final class ModelManager: ObservableObject {
 
     // MARK: - Published state
 
+    @Published private(set) var recognitionEngine: RecognitionEngine
     @Published private(set) var currentModel: Model
     @Published private(set) var isDownloading: Bool = false
     @Published private(set) var downloadProgress: Double = 0  // 0.0 – 1.0
@@ -78,10 +84,19 @@ final class ModelManager: ObservableObject {
     // MARK: - Storage
 
     private let storageKey = "v2.model.selected"
+    private let engineKey = "v2.recognitionEngine"
 
     private init() {
-        let saved = UserDefaults.standard.string(forKey: storageKey)
+        let defaults = UserDefaults.standard
+        let preferredEngine = defaults.string(forKey: engineKey).flatMap(RecognitionEngine.init(rawValue:))
+        self.recognitionEngine = preferredEngine ?? (StreamingRecognition.isInstalled ? .tinyASR : .whisper)
+        let saved = defaults.string(forKey: storageKey)
         self.currentModel = saved.flatMap(Model.init(rawValue:)) ?? .small
+    }
+
+    func setRecognitionEngine(_ engine: RecognitionEngine) {
+        recognitionEngine = engine
+        UserDefaults.standard.set(engine.rawValue, forKey: engineKey)
     }
 
     func setCurrentModel(_ m: Model) {
@@ -130,6 +145,7 @@ final class ModelManager: ObservableObject {
     /// (новый пользователь, legacy bundled тоже отсутствует). Используется
     /// для триггера онбординга.
     func needsOnboarding() -> Bool {
+        if recognitionEngine == .tinyASR, StreamingRecognition.isInstalled { return false }
         for m in Model.allCases {
             if isModelAvailable(m) { return false }
         }

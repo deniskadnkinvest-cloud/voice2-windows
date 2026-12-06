@@ -14,24 +14,29 @@ final class StreamingRecognition: @unchecked Sendable {
     private var inputClosed = false
     private var result: Task<String?, Never>?
 
-    static func startIfInstalled() -> StreamingRecognition? {
-        let directory = FileManager.default.homeDirectoryForCurrentUser
+    private static var directory: URL {
+        FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/VoiceTuT/tinyasr", isDirectory: true)
+    }
+
+    static var isInstalled: Bool {
+        let directory = directory
+        let files = FileManager.default
+        return files.isExecutableFile(atPath: directory.appendingPathComponent("tinyasr-stream").path)
+            && files.isReadableFile(atPath: directory.appendingPathComponent("en-ru-uk.tzf").path)
+            && files.isReadableFile(atPath: directory.appendingPathComponent("silero_vad.onnx").path)
+    }
+
+    static func startIfInstalled() -> StreamingRecognition? {
+        guard isInstalled else { return nil }
         return StreamingRecognition(directory: directory)
     }
 
     private init?(directory: URL) {
-        let executable = directory.appendingPathComponent("tinyasr-stream")
-        let model = directory.appendingPathComponent("en-ru-uk.tzf")
-        let vad = directory.appendingPathComponent("silero_vad.onnx")
-        let files = FileManager.default
-        guard files.isExecutableFile(atPath: executable.path),
-              files.isReadableFile(atPath: model.path),
-              files.isReadableFile(atPath: vad.path),
-              fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else { return nil }
+        guard fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else { return nil }
 
-        process.executableURL = executable
-        process.arguments = [model.path, vad.path]
+        process.executableURL = directory.appendingPathComponent("tinyasr-stream")
+        process.arguments = ["en-ru-uk.tzf", "silero_vad.onnx"].map { directory.appendingPathComponent($0).path }
         process.standardInput = input
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice

@@ -1,19 +1,35 @@
 import AVFoundation
 import CoreAudio
 
-// Запись с выбором устройства ввода.
-//
-// ДВА пути:
-//  1. deviceID == nil (системный вход по умолчанию) → простой AVAudioRecorder.
-//     Это рок-солид путь, который никогда не зависал. Используется в обычном случае.
-//  2. deviceID != nil (нужно ПЕРЕОПРЕДЕЛИТЬ устройство, напр. во время звонка
-//     AirPods-дефолт → встроенный микрофон) → AVAudioEngine с явным AudioDeviceID.
-//     ВЕСЬ HAL/CoreAudio-код выполняется на ФОНОВОЙ serial-очереди — иначе обращение
-//     к inputFormat во время реконфигурации устройства дедлочит главный поток
-//     (баг 2026-06-02: UI замерзал, окно не открывалось, 39% CPU на HAL-мьютексе).
-
+// The engine supplies live audio when streaming is available or a specific microphone is selected.
 final class Recorder {
+    struct Recording {
+        let url: URL
+        let recognition: StreamingRecognition?
+        fileprivate let finalized: DispatchGroup
+        fileprivate let meter: PeakMeter
+
+        var peak: Float { meter.peak }
+
+        func waitUntilFinalized() async -> Bool {
+            let group = finalized
+            return await withCheckedContinuation { continuation in
+                let deadline = DispatchTime.now() + 2
+                DispatchQueue.global().async {
+                    continuation.resume(returning: group.wait(timeout: deadline) == .success)
+                }
+            }
+        }
+
+        func discardWhenFinalized() {
+            finalized.notify(queue: .global()) {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+    }
+
     private(set) var currentURL: URL?
+    private var recognition: StreamingRecognition?
 
     // Серийная очередь для ВСЕХ операций AVAudioEngine/CoreAudio — никогда не main.
     private let audioQueue = DispatchQueue(label: "com.voicetut.audio", qos: .userInitiated)
@@ -26,35 +42,59 @@ final class Recorder {
 
     // Fallback / default path
     private var legacyRecorder: AVAudioRecorder?
+    private var engineFallback: AVAudioRecorder?
+    private var fallbackMeter: DispatchSourceTimer?
 
-    private let peakLock = NSLock()
-    private var enginePeak: Float = -160
+    fileprivate final class PeakMeter {
+        private let lock = NSLock()
+        private var maximum: Float = -160
 
-    /// deviceID nil = системный дефолт (AVAudioRecorder). Иначе AVAudioEngine на фоне.
+        var peak: Float { lock.withLock { maximum } }
+
+        func update(_ peak: Float) {
+            lock.withLock { maximum = max(maximum, peak) }
+        }
+    }
+
+    private var meter = PeakMeter()
+
+    /// A nil device uses the system microphone.
     func start(deviceID: AudioDeviceID? = nil) -> Bool {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString)
             .appendingPathExtension("wav")
         currentURL = url
+        let meter = PeakMeter()
+        self.meter = meter
 
-        guard let devID = deviceID else {
+        let streaming = StreamingRecognition.startIfInstalled()
+        recognition = streaming
+        guard deviceID != nil || streaming != nil else {
             // Обычный путь — синхронный, быстрый, безопасный.
             usingEngine = false
-            if startLegacy(url: url) { return true }
+            legacyRecorder = startLegacy(url: url)
+            if legacyRecorder != nil { return true }
             currentURL = nil
             return false
         }
 
         // Путь с переопределением устройства — движок на фоне, main не блокируем.
         usingEngine = true
-        enginePeak = -160
-        audioQueue.async { [weak self] in
-            guard let self else { return }
-            if !self.startEngine(url: url, deviceID: devID) {
-                // Движок не поднялся — откатываемся на дефолтный recorder (тоже на этой очереди).
-                print("[Recorder] Engine failed → fallback to default AVAudioRecorder")
-                self.usingEngine = false
-                _ = self.startLegacy(url: url)
+        audioQueue.async { [self] in
+            if !startEngine(url: url, deviceID: deviceID, recognition: streaming, meter: meter) {
+                streaming?.cancel()
+                engineFallback = startLegacy(url: url)
+                if let engineFallback {
+                    let timer = DispatchSource.makeTimerSource(queue: audioQueue)
+                    timer.schedule(deadline: .now(), repeating: .milliseconds(100))
+                    timer.setEventHandler { [weak engineFallback] in
+                        guard let engineFallback else { return }
+                        engineFallback.updateMeters()
+                        meter.update(engineFallback.peakPower(forChannel: 0))
+                    }
+                    fallbackMeter = timer
+                    timer.resume()
+                }
             }
         }
         // Оптимистично: файл будет наполнен с фоновой очереди. URL уже есть.
@@ -63,11 +103,13 @@ final class Recorder {
 
     // MARK: - AVAudioEngine path (выполняется ТОЛЬКО на audioQueue)
 
-    private func startEngine(url: URL, deviceID: AudioDeviceID) -> Bool {
+    private func startEngine(
+        url: URL, deviceID: AudioDeviceID?, recognition: StreamingRecognition?, meter: PeakMeter
+    ) -> Bool {
         let engine = AVAudioEngine()
         let input = engine.inputNode
 
-        if let unit = input.audioUnit {
+        if let deviceID, let unit = input.audioUnit {
             var id = deviceID
             let st = AudioUnitSetProperty(
                 unit, kAudioOutputUnitProperty_CurrentDevice,
@@ -77,7 +119,7 @@ final class Recorder {
             if st != noErr { print("[Recorder] setDevice failed: \(st)") }
         }
 
-        let inFormat = input.inputFormat(forBus: 0)
+        let inFormat = input.outputFormat(forBus: 0)
         guard inFormat.channelCount > 0, inFormat.sampleRate > 0 else {
             print("[Recorder] invalid input format")
             return false
@@ -111,7 +153,7 @@ final class Recorder {
         self.audioFile = file
 
         input.installTap(onBus: 0, bufferSize: 4096, format: inFormat) { [weak self] buffer, _ in
-            self?.processTapBuffer(buffer, inFormat: inFormat, outFormat: outFormat)
+            self?.processTapBuffer(buffer, inFormat: inFormat, outFormat: outFormat, recognition: recognition, meter: meter)
         }
 
         engine.prepare()
@@ -125,11 +167,14 @@ final class Recorder {
             return false
         }
         self.engine = engine
-        print("[Recorder] Engine started (device \(deviceID))")
+        print("[Recorder] Engine started")
         return true
     }
 
-    private func processTapBuffer(_ buffer: AVAudioPCMBuffer, inFormat: AVAudioFormat, outFormat: AVAudioFormat) {
+    private func processTapBuffer(
+        _ buffer: AVAudioPCMBuffer, inFormat: AVAudioFormat, outFormat: AVAudioFormat,
+        recognition: StreamingRecognition?, meter: PeakMeter
+    ) {
         guard let conv = converter, let file = audioFile else { return }
         let ratio = outFormat.sampleRate / inFormat.sampleRate
         let cap = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 1024)
@@ -149,14 +194,15 @@ final class Recorder {
             let p = ch[0]
             for i in 0..<n { let v = abs(p[i]); if v > maxAbs { maxAbs = v } }
             let db = maxAbs > 0 ? 20 * log10(maxAbs) : -160
-            peakLock.lock(); if db > enginePeak { enginePeak = db }; peakLock.unlock()
+            meter.update(db)
+            recognition?.append(p, count: n)
         }
         try? file.write(from: outBuf)
     }
 
     // MARK: - Default AVAudioRecorder path
 
-    private func startLegacy(url: URL) -> Bool {
+    private func startLegacy(url: URL) -> AVAudioRecorder? {
         let settings: [String: Any] = [
             AVFormatIDKey: Int(kAudioFormatLinearPCM),
             AVSampleRateKey: 16000,
@@ -168,48 +214,54 @@ final class Recorder {
         do {
             let r = try AVAudioRecorder(url: url, settings: settings)
             r.isMeteringEnabled = true
-            r.record()
-            legacyRecorder = r
-            return true
+            return r.record() ? r : nil
         } catch {
             print("[Recorder] legacy failed: \(error)")
-            return false
+            return nil
         }
     }
 
     // MARK: - Public
 
-    func peakPower() -> Float? {
-        if usingEngine {
-            peakLock.lock(); defer { peakLock.unlock() }
-            return enginePeak
-        }
-        guard let r = legacyRecorder else { return nil }
-        r.updateMeters()
-        return r.peakPower(forChannel: 0)
+    func sampleLegacyPeak() {
+        guard let recorder = legacyRecorder else { return }
+        recorder.updateMeters()
+        meter.update(recorder.peakPower(forChannel: 0))
     }
 
-    func stop() -> URL? {
-        let url = currentURL
+    func stop() -> Recording? {
+        guard let url = currentURL else { return nil }
         currentURL = nil
+        let stream = recognition
+        recognition = nil
+        let finalized = DispatchGroup()
+        let meter = self.meter
 
         if usingEngine {
-            // Тэрдаун движка и закрытие файла — на audioQueue, с ограниченным ожиданием,
-            // чтобы whisper не прочитал недописанный WAV. main не зависнет: ждём максимум 2с.
-            let sem = DispatchSemaphore(value: 0)
-            audioQueue.async { [weak self] in
-                self?.engine?.inputNode.removeTap(onBus: 0)
-                self?.engine?.stop()
-                self?.engine = nil
-                self?.converter = nil
-                self?.audioFile = nil   // закрытие финализирует WAV
-                sem.signal()
+            finalized.enter()
+            audioQueue.async { [self] in
+                if let engine {
+                    engine.inputNode.removeTap(onBus: 0)
+                    engine.stop()
+                }
+                engine = nil
+                converter = nil
+                audioFile = nil
+                fallbackMeter?.cancel()
+                fallbackMeter = nil
+                if let engineFallback {
+                    engineFallback.updateMeters()
+                    meter.update(engineFallback.peakPower(forChannel: 0))
+                    engineFallback.stop()
+                }
+                engineFallback = nil
+                finalized.leave()
             }
-            _ = sem.wait(timeout: .now() + 2.0)
         } else {
+            sampleLegacyPeak()
             legacyRecorder?.stop()
             legacyRecorder = nil
         }
-        return url
+        return Recording(url: url, recognition: stream, finalized: finalized, meter: meter)
     }
 }

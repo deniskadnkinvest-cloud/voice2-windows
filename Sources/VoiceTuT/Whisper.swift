@@ -44,22 +44,23 @@ enum Whisper {
             return nil
         }
 
-        // Drain stderr concurrently — prevents pipe-buffer deadlock (64 KB on macOS).
-        // whisper-cli verbose Metal/GGML output easily exceeds this limit.
-        let stderrTask = Task.detached { errPipe.fileHandleForReading.readDataToEndOfFile() }
+        // Drain both pipes while Whisper is running, including long transcripts.
+        async let stderr = read(errPipe.fileHandleForReading)
+        async let stdout = read(outPipe.fileHandleForReading)
 
-        // Suspend the cooperative thread instead of blocking it with waitUntilExit().
-        // Whisper can take 5-30s; blocking the thread starves other async work.
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            p.terminationHandler = { _ in cont.resume() }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global().async {
+                p.waitUntilExit()
+                continuation.resume()
+            }
         }
 
-        let errData = await stderrTask.value
+        let errData = await stderr
         if let errText = String(data: errData, encoding: .utf8), !errText.isEmpty {
             print("[Whisper] stderr: \(errText.prefix(400))")
         }
 
-        let raw = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let raw = String(data: await stdout, encoding: .utf8) ?? ""
         try? FileManager.default.removeItem(at: wav)
 
         let text = raw
@@ -71,5 +72,13 @@ enum Whisper {
 
         print("[Whisper] \"\(String(text.prefix(60)))\"")
         return text.isEmpty ? nil : text
+    }
+
+    private static func read(_ handle: FileHandle) async -> Data {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global().async {
+                continuation.resume(returning: (try? handle.readToEnd()) ?? Data())
+            }
+        }
     }
 }

@@ -40,7 +40,6 @@ final class AppState: ObservableObject {
     private let hotkey   = Hotkey()
     private var timer: Timer?
     private var seconds = 0
-    private var recordingMaxPeak: Float = -160
 
     // Generation counter: identifies each recording session.
     // Used to decide injection: if a newer recording has started by the time
@@ -140,7 +139,6 @@ final class AppState: ObservableObject {
 
         targetApp = prevApp
         generation += 1  // invalidate any in-flight whisper task
-        recordingMaxPeak = -160
 
         // Snapshot Shift state at start — Shift held = user wants this dictation
         // to stay 100% local (no OpenAI round-trip).
@@ -171,10 +169,7 @@ final class AppState: ObservableObject {
                 guard let self, self.isRecording else { return }
                 self.seconds += 1
                 Pill.shared.update(seconds: self.seconds)
-                // Track peak over entire recording so the silence check uses the max, not the instantaneous level at stop time
-                if let p = self.recorder.peakPower(), p > self.recordingMaxPeak {
-                    self.recordingMaxPeak = p
-                }
+                self.recorder.sampleLegacyPeak()
             }
         }
         t.tolerance = 0.15
@@ -192,22 +187,12 @@ final class AppState: ObservableObject {
         timer?.invalidate()
         timer = nil
 
-        // Take one last sample, then use the max across the entire recording
-        if let p = recorder.peakPower(), p > recordingMaxPeak { recordingMaxPeak = p }
-        let peak: Float? = recordingMaxPeak > -150 ? recordingMaxPeak : nil
-        guard let wav = recorder.stop() else {
+        guard let recording = recorder.stop() else {
             Pill.shared.hide()
             return
         }
 
-        if let peak, peak < silenceThreshold {
-            log("🤫 Тишина (пик \(Int(peak)) dB) — пропускаю")
-            Pill.shared.hide()
-            try? FileManager.default.removeItem(at: wav)
-            return
-        }
-
-        log("⏸ Остановлено (пик \(peak.map { "\(Int($0)) dB" } ?? "?"), запускаю whisper…")
+        log("⏸ Остановлено, получаю текст…")
         Pill.shared.showTranscribing()
 
         let target = targetApp
@@ -225,8 +210,24 @@ final class AppState: ObservableObject {
         Pill.shared.setQueueCount(self.inFlightCount)
 
         Task.detached(priority: .userInitiated) {
-            // 1. Whisper — локально, ~1–2 c на M-series.
-            let raw = await Whisper.run(wav: wav, initialPrompt: whisperPrompt)
+            let raw: String?
+            if await recording.waitUntilFinalized() {
+                defer { try? FileManager.default.removeItem(at: recording.url) }
+                let peak = recording.peak
+                if peak > -150 && peak < self.silenceThreshold {
+                    recording.recognition?.cancel()
+                    raw = nil
+                } else if let streamed = await recording.recognition?.finish() {
+                    raw = streamed
+                } else {
+                    raw = await Whisper.run(wav: recording.url, initialPrompt: whisperPrompt)
+                }
+            } else {
+                recording.recognition?.cancel()
+                recording.discardWhenFinalized()
+                await MainActor.run { self.log("⚠️ Запись не завершилась вовремя") }
+                raw = nil
+            }
 
             // 2. Алиасы словаря — детерминированно и быстро. Это «быстрый» текст,
             //    который можно вставить немедленно, не дожидаясь облака.
@@ -239,7 +240,7 @@ final class AppState: ObservableObject {
                 await MainActor.run {
                     self.inFlightCount = max(0, self.inFlightCount - 1)
                     Pill.shared.setQueueCount(self.inFlightCount)
-                    self.log("⚠️ Пустой результат (тишина или ошибка whisper)")
+                    self.log("⚠️ Пустой результат (тишина или ошибка распознавания)")
                     if self.generation == gen && self.inFlightCount == 0 { Pill.shared.hide() }
                 }
                 return
@@ -370,16 +371,11 @@ final class AppState: ObservableObject {
     //  • "builtin" — всегда встроенный
     //  • "system" — всегда системный по умолчанию (старое поведение)
     //  • "<uid>" — конкретное устройство
-    // Возвращает (AudioDeviceID? для recorder, человекочитаемую метку для лога).
-    // Возвращает (AudioDeviceID?, метка). nil = «использовать системный дефолт»
-    // → AppState/Recorder идут безопасным путём AVAudioRecorder (не AVAudioEngine).
-    // Конкретный id возвращается ТОЛЬКО когда реально переопределяем устройство
-    // (оно отличается от системного дефолта) — тогда включается AVAudioEngine-путь.
+    // A nil device selects the system microphone without an explicit device override.
     nonisolated func resolveInputDevice() -> (AudioDeviceID?, String) {
         let choice = UserDefaults.standard.string(forKey: "v2.audio.device") ?? "auto"
         let sysDefault = AudioDevices.systemDefaultInput()
 
-        // helper: если цель == системный дефолт, отдаём nil (безопасный путь)
         func resolve(_ target: AudioInputDevice?, label: String) -> (AudioDeviceID?, String) {
             guard let target else { return (nil, "системный по умолчанию") }
             if let sysDefault, sysDefault.id == target.id {

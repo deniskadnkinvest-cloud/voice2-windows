@@ -38,6 +38,7 @@ struct MainView: View {
     @ObservedObject private var pill = Pill.shared.state
     @State private var page: Page = .dictation
     @State private var confirmsHistoryClear = false
+    @AppStorage(PillView.opacityPreferenceKey) private var indicatorOpacity = 1.0
 
     var body: some View {
         HStack(spacing: 0) {
@@ -343,7 +344,19 @@ struct MainView: View {
             Text("Двойной тап хоткея = hands-free режим (запись до следующего тапа)")
                 .font(.system(size: 10)).foregroundColor(.secondary)
 
-            Text("Индикатор-пилюля: зажмите и тяните чтобы переместить")
+            Divider()
+
+            HStack {
+                Slider(value: $indicatorOpacity, in: PillView.opacityRange, step: 0.05) {
+                    Text("Непрозрачность индикатора")
+                }
+                .accessibilityValue(indicatorOpacity.formatted(.percent.precision(.fractionLength(0))))
+                Text(indicatorOpacity, format: .percent.precision(.fractionLength(0)))
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 42, alignment: .trailing)
+            }
+            Text("Перетащи круг, чтобы переместить его.")
                 .font(.system(size: 10)).foregroundColor(.secondary)
 
             Button("🔬 Диагностика хоткея") { app.diagnoseHotkey() }

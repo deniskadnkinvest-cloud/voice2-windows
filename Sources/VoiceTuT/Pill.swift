@@ -64,7 +64,7 @@ final class Pill {
         panel.isMovableByWindowBackground = true  // drag to reposition
         panel.isReleasedWhenClosed = false
 
-        let host = NSHostingView(rootView: PillView(state: state).preferredColorScheme(.dark))
+        let host = NSHostingView(rootView: PillView(state: state, isFloating: true).preferredColorScheme(.dark))
         host.frame = panel.contentView!.bounds
         host.autoresizingMask = [.width, .height]
         host.wantsLayer = true
@@ -220,8 +220,13 @@ final class Pill {
 
 struct PillView: View {
     static let diameter: CGFloat = 54
+    static let opacityPreferenceKey = "v2.indicator.opacity"
+    static let opacityRange = 0.25...1.0
+
     private static let designDiameter: CGFloat = 108
     @ObservedObject var state: PillState
+    var isFloating = false
+    @AppStorage(PillView.opacityPreferenceKey) private var overlayOpacity = 1.0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private enum Activity { case ready, recording, processing, sending, done, error }
@@ -254,6 +259,7 @@ struct PillView: View {
         .scaleEffect(Self.diameter / Self.designDiameter)
         .frame(width: Self.diameter, height: Self.diameter)
         .contentShape(Circle())
+        .opacity(isFloating ? overlayOpacity : 1)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(status)
         .help(status)

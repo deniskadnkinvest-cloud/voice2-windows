@@ -28,24 +28,45 @@ final class PillState: ObservableObject {
 
 // MARK: - Floating panel
 
+private final class IndicatorPanel: NSPanel {
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown, let contentView {
+            let point = contentView.convert(event.locationInWindow, from: nil)
+            let bounds = contentView.bounds
+            let dx = point.x - bounds.midX
+            let dy = point.y - bounds.midY
+            let radius = min(bounds.width, bounds.height) / 2
+            if dx * dx + dy * dy <= radius * radius {
+                performDrag(with: event)
+                return
+            }
+        }
+        super.sendEvent(event)
+    }
+}
+
+private final class IndicatorHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 @MainActor
-final class Pill {
+final class Pill: NSObject, NSWindowDelegate {
     static let shared = Pill()
 
     let state = PillState()
     private let panel: NSPanel
     private var hideWork: DispatchWorkItem?
+    private static let positionPreferenceKey = "v2.indicator.position"
 
-    private init() {
-        panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: PillView.diameter, height: PillView.diameter),
+    private override init() {
+        panel = IndicatorPanel(
+            contentRect: NSRect(x: 0, y: 0, width: PillView.floatingDiameter, height: PillView.floatingDiameter),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
-        // CGShieldingWindowLevel — выше screensaver, выше full-screen apps,
-        // выше альтернативных оверлеев. Это самый верхний уровень для обычных приложений.
-        panel.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
+        super.init()
+        panel.level = .statusBar
         panel.hidesOnDeactivate = false    // stays visible when Voice2 loses focus
         panel.backgroundColor = .clear
         panel.isOpaque = false
@@ -58,17 +79,18 @@ final class Pill {
             .stationary,
             .ignoresCycle,
         ]
-        panel.isMovableByWindowBackground = true  // drag to reposition
+        panel.isMovable = true
         panel.isReleasedWhenClosed = false
 
-        let host = NSHostingView(rootView: PillView(state: state, isFloating: true).preferredColorScheme(.dark))
+        let host = IndicatorHostingView(rootView: PillView(state: state, isFloating: true).preferredColorScheme(.dark))
         host.frame = panel.contentView!.bounds
         host.autoresizingMask = [.width, .height]
         host.wantsLayer = true
         host.layer?.backgroundColor = NSColor.clear.cgColor
         panel.contentView = host
 
-        reposition()  // initial position only — dragging preserves position
+        restorePosition()
+        panel.delegate = self
 
         // Пилюля персистентна: всегда на экране, в покое сворачивается в маленькую
         // точку-микрофон. Так оператор всегда видит, где она и в каком состоянии.
@@ -183,23 +205,38 @@ final class Pill {
         hideWork = nil
     }
 
-    private func reposition() {
+    func windowDidMove(_ notification: Notification) {
+        let origin = panel.frame.origin
+        UserDefaults.standard.set([Double(origin.x), Double(origin.y)], forKey: Self.positionPreferenceKey)
+    }
+
+    private func restorePosition() {
+        if let coordinates = UserDefaults.standard.array(forKey: Self.positionPreferenceKey) as? [Double],
+           coordinates.count == 2, coordinates.allSatisfy(\.isFinite) {
+            let saved = CGRect(origin: CGPoint(x: coordinates[0], y: coordinates[1]), size: panel.frame.size)
+            if let screen = NSScreen.screens.first(where: { $0.visibleFrame.intersects(saved) }) {
+                let visible = screen.visibleFrame
+                let x = min(max(saved.minX, visible.minX), visible.maxX - saved.width)
+                let y = min(max(saved.minY, visible.minY), visible.maxY - saved.height)
+                panel.setFrameOrigin(NSPoint(x: x, y: y))
+                return
+            }
+        }
         guard let screen = NSScreen.main else { return }
-        let f = screen.visibleFrame
-        let x = f.midX - panel.frame.width / 2
-        let y = f.minY + 80
-        panel.setFrameOrigin(NSPoint(x: x, y: y))
+        let visible = screen.visibleFrame
+        panel.setFrameOrigin(NSPoint(x: visible.midX - panel.frame.width / 2, y: visible.minY + 80))
     }
 }
 
 // MARK: - SwiftUI view
 
 struct PillView: View {
-    static let diameter: CGFloat = 54
+    static let floatingDiameter: CGFloat = 46
     static let opacityPreferenceKey = "v2.indicator.opacity"
     static let opacityRange = 0.25...1.0
 
     private static let designDiameter: CGFloat = 108
+    private var diameter: CGFloat { isFloating ? Self.floatingDiameter : 54 }
     @ObservedObject var state: PillState
     var isFloating = false
     @AppStorage(PillView.opacityPreferenceKey) private var overlayOpacity = 1.0
@@ -232,8 +269,8 @@ struct PillView: View {
         .foregroundStyle(PlanetTheme.ink)
         .frame(width: Self.designDiameter, height: Self.designDiameter)
         .clipShape(Circle())
-        .scaleEffect(Self.diameter / Self.designDiameter)
-        .frame(width: Self.diameter, height: Self.diameter)
+        .scaleEffect(diameter / Self.designDiameter)
+        .frame(width: diameter, height: diameter)
         .contentShape(Circle())
         .opacity(isFloating ? overlayOpacity : 1)
         .accessibilityElement(children: .ignore)

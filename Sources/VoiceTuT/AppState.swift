@@ -421,7 +421,7 @@ final class AppState: ObservableObject {
                 if canPaste {
                     terms = context.terms
                     let source = context.lineCount.map { "cmux · \($0) строк · " }
-                        ?? (context.imageWindowTitle == nil ? "" : "Chrome · видимый текст · ")
+                        ?? (context.usesVisualText ? "видимый текст · " : "")
                     log("Контекст окна · \(source)\(terms.count) терминов")
                     diagnostics.notice("Context read: \(context.lineCount ?? 0, privacy: .public) lines, \(terms.count, privacy: .public) terms")
                 }
@@ -473,7 +473,7 @@ final class AppState: ObservableObject {
             self.log("💾 Фоновая запись готова, добавлена в историю (новая запись активна — не вставляем)")
         }
         guard !Task.isCancelled else { return nil }
-        if entryID != nil, !terms.isEmpty, context?.imageWindowTitle == nil {
+        if entryID != nil, !terms.isEmpty, context?.usesVisualText != true {
             let observations = recognized == text ? result.observations
                 : CmuxContext.resolve(terms, in: recognized, learned: savedAliases).observations
             let learned = Vocabulary.shared.observeContext(observations)

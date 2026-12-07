@@ -983,8 +983,14 @@ struct ModelSection: View {
     @ObservedObject private var manager = ModelManager.shared
     @AppStorage(WindowContext.preferenceKey) private var useWindowContext = false
     @AppStorage(Vocabulary.contextLearningKey) private var learnFromContext = true
-    @AppStorage(ChromeWindowContext.preferenceKey) private var useChromeVisibleText = false
+    @AppStorage(VisualWindowContext.preferenceKey) private var visualSelection = ""
+    @AppStorage(VisualWindowContext.previousChromeKey) private var previousChromeEnabled = false
+    @State private var screenAccessGranted = CGPreflightScreenCaptureAccess()
     @State private var showOnboarding = false
+
+    private var visualMode: VisualWindowContext.Mode {
+        VisualWindowContext.Mode(selection: visualSelection, previousChromeEnabled: previousChromeEnabled)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -1019,15 +1025,32 @@ struct ModelSection: View {
                 Text("Перед вставкой VoiceTuT уточняет написание по тексту, доступному в этом окне. Обработка проходит на Mac.")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-                Toggle("Читать видимый текст в Chrome", isOn: $useChromeVisibleText)
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                if useChromeVisibleText && !CGPreflightScreenCaptureAccess() {
-                    Button("Разрешить доступ к экрану") { _ = CGRequestScreenCaptureAccess() }
-                        .controlSize(.small)
-                    Text("macOS запрашивает доступ к экрану. VoiceTuT распознаёт один кадр активного окна Chrome на Mac.")
+                Picker("Распознавать текст на снимке", selection: Binding(
+                    get: { visualMode },
+                    set: { visualSelection = $0.rawValue }
+                )) {
+                    Text("Выкл.").tag(VisualWindowContext.Mode.off)
+                    Text("Только Chrome").tag(VisualWindowContext.Mode.chrome)
+                    Text("Активное окно").tag(VisualWindowContext.Mode.allWindows)
+                }
+                .pickerStyle(.segmented)
+                if visualMode != .off {
+                    Text("VoiceTuT берёт один кадр активного окна для подсказки по написанию. Кадр и распознанный текст обрабатываются в памяти Mac.")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
+                    if !screenAccessGranted {
+                        HStack {
+                            Button("Разрешить доступ к экрану") {
+                                screenAccessGranted = CGRequestScreenCaptureAccess()
+                            }
+                            Button("Открыть системные настройки") {
+                                if let url = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            }
+                        }
+                        .controlSize(.small)
+                    }
                 }
                 Toggle("Автоматически пополнять словарь", isOn: $learnFromContext)
                     .toggleStyle(.switch)
@@ -1038,6 +1061,10 @@ struct ModelSection: View {
                         .foregroundStyle(.secondary)
                 }
             }
+        }
+        .onAppear { screenAccessGranted = CGPreflightScreenCaptureAccess() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            screenAccessGranted = CGPreflightScreenCaptureAccess()
         }
         .sheet(isPresented: $showOnboarding) {
             OnboardingView { showOnboarding = false }

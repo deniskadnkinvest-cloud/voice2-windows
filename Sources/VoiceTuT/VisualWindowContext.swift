@@ -2,9 +2,22 @@ import AppKit
 import ScreenCaptureKit
 import Vision
 
-enum ChromeWindowContext {
+enum VisualWindowContext {
     static let bundleIdentifier = "com.google.Chrome"
-    static let preferenceKey = "v2.recognition.chromeVisibleText"
+    static let preferenceKey = "v2.recognition.visualWindowContext"
+    static let previousChromeKey = "v2.recognition.chromeVisibleText"
+
+    enum Mode: String {
+        case off, chrome, allWindows
+
+        init(selection: String?, previousChromeEnabled: Bool) {
+            self = selection.flatMap(Self.init(rawValue:)) ?? (previousChromeEnabled ? .chrome : .off)
+        }
+
+        func allowsCapture(in bundleIdentifier: String?) -> Bool {
+            self == .allWindows || (self == .chrome && bundleIdentifier == VisualWindowContext.bundleIdentifier)
+        }
+    }
 
     static func readTerms(processID: pid_t, frame: CGRect, isCurrent: () -> Bool) async -> [String] {
         guard CGPreflightScreenCaptureAccess(), !Task.isCancelled,

@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import Carbon
 import Foundation
@@ -18,35 +19,84 @@ enum WindowContext {
         }
     }
 
-    struct Capture: @unchecked Sendable {
+    struct Capture: Sendable {
         let terms: [String]
         let lineCount: Int?
-        let terminal: CmuxContext.Target?
-        fileprivate let visual: VisualDestination?
-        // AX elements are references to a specific remote UI element.
+        let usesVisualText: Bool
+    }
+
+    struct Destination: @unchecked Sendable {
+        let processID: pid_t
         fileprivate let window: AXUIElement?
+        fileprivate let surface: CmuxContext.Target?
+        fileprivate let browserTab: AXUIElement?
 
-        var usesVisualText: Bool { visual != nil }
-
-        func matchesFocusedWindow(processID: pid_t) -> Bool {
-            guard let window else { return terminal != nil }
-            guard let focused = WindowContext.focusedWindow(processID: processID),
-                  CFEqual(window, focused) else { return false }
-            return visual?.matches(processID: processID, window: focused) ?? true
-        }
-
-        func matchesDestination(processID: pid_t) async -> Bool {
-            await withCheckedContinuation { continuation in
+        func matches() async -> Bool {
+            guard await WindowContext.isFrontmost(processID) else { return false }
+            let sameTarget: Bool = await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
-                    let matchesWindow = self.matchesFocusedWindow(processID: processID)
-                    let matchesTerminal = self.terminal.map { CmuxContext.focusedTerminal() == $0 } ?? true
-                    continuation.resume(returning: matchesWindow && matchesTerminal)
+                    if let surface, CmuxContext.focusedSurface() != surface {
+                        continuation.resume(returning: false)
+                        return
+                    }
+                    if let window {
+                        guard let focused = WindowContext.focusedWindow(processID: processID),
+                              CFEqual(window, focused) else {
+                            continuation.resume(returning: false)
+                            return
+                        }
+                        if let browserTab {
+                            guard let selected = WindowContext.selectedBrowserTab(in: focused),
+                                  CFEqual(browserTab, selected) else {
+                                continuation.resume(returning: false)
+                                return
+                            }
+                        }
+                    }
+                    continuation.resume(returning: true)
                 }
             }
+            guard sameTarget else { return false }
+            return await WindowContext.isFrontmost(processID)
         }
     }
 
+    @MainActor
+    private static func isFrontmost(_ processID: pid_t) -> Bool {
+        NSWorkspace.shared.frontmostApplication?.processIdentifier == processID
+    }
+
+    static func destination(processID: pid_t, bundleIdentifier: String?) async -> Destination? {
+        guard await isFrontmost(processID) else { return nil }
+        let target: Destination? = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                if bundleIdentifier == CmuxContext.bundleIdentifier {
+                    let destination = CmuxContext.focusedSurface().map {
+                        Destination(processID: processID, window: nil, surface: $0, browserTab: nil)
+                    }
+                    continuation.resume(returning: destination)
+                    return
+                }
+                guard let window = focusedWindow(processID: processID) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let isChrome = bundleIdentifier == VisualWindowContext.bundleIdentifier
+                let browserTab = isChrome ? selectedBrowserTab(in: window) : nil
+                guard !isChrome || browserTab != nil else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                continuation.resume(returning: Destination(processID: processID, window: window,
+                                                          surface: nil, browserTab: browserTab))
+            }
+        }
+        guard !Task.isCancelled, await isFrontmost(processID) else { return nil }
+        return target
+    }
+
     static func capture(processID: pid_t, bundleIdentifier: String?) async -> Capture? {
+        guard await isFrontmost(processID) else { return nil }
         let defaults = UserDefaults.standard
         let mode = VisualWindowContext.Mode(selection: defaults.string(forKey: VisualWindowContext.preferenceKey),
                                             previousChromeEnabled: defaults.bool(forKey: VisualWindowContext.previousChromeKey))
@@ -61,9 +111,8 @@ enum WindowContext {
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 if bundleIdentifier == CmuxContext.bundleIdentifier {
-                    let window = focusedWindow(processID: processID)
                     let capture = CmuxContext.capture().map {
-                        Capture(terms: $0.terms, lineCount: $0.lineCount, terminal: $0.target, visual: nil, window: window)
+                        Capture(terms: $0.terms, lineCount: $0.lineCount, usesVisualText: false)
                     }
                     continuation.resume(returning: capture)
                 } else {
@@ -144,7 +193,7 @@ enum WindowContext {
             return destination.matches(processID: processID, window: current)
         }
         guard !terms.isEmpty, !Task.isCancelled else { return nil }
-        return Capture(terms: terms, lineCount: nil, terminal: nil, visual: destination, window: window)
+        return Capture(terms: terms, lineCount: nil, usesVisualText: true)
     }
 
     private static func focusedWindow(processID: pid_t) -> AXUIElement? {
@@ -242,6 +291,6 @@ enum WindowContext {
               !visibleText.isEmpty else { return nil }
 
         let text = visibleText.reversed().joined(separator: "\n")
-        return Capture(terms: CmuxContext.terms(in: text), lineCount: nil, terminal: nil, visual: nil, window: window)
+        return Capture(terms: CmuxContext.terms(in: text), lineCount: nil, usesVisualText: false)
     }
 }

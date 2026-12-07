@@ -22,6 +22,7 @@ final class AppState: ObservableObject {
     @Published var micOK = false
     @Published var axOK = false
     @Published var hotkeyOK = false
+    @Published private(set) var screenCaptureOK = CGPreflightScreenCaptureAccess()
     @Published var logLines: [LogEntry] = []
     @Published var history: [HistoryEntry] = []
     @Published var inFlightCount: Int = 0
@@ -30,7 +31,7 @@ final class AppState: ObservableObject {
     private var processingTask: Task<Void, Never>?
     private var processingRecording: Recorder.Recording?
     private var contextTask: Task<WindowContext.Capture?, Never>?
-    private var contextProcess: pid_t?
+    private var pasteDestinationTask: Task<WindowContext.Destination?, Never>?
 
     private let historyKey = "v2.history"
     private let historyLimit = 30
@@ -163,13 +164,11 @@ final class AppState: ObservableObject {
         }
 
         contextTask = nil
-        contextProcess = nil
         if UserDefaults.standard.bool(forKey: WindowContext.preferenceKey),
            let app = NSWorkspace.shared.frontmostApplication,
            app.processIdentifier != ProcessInfo.processInfo.processIdentifier {
             let pid = app.processIdentifier
             let bundle = app.bundleIdentifier
-            contextProcess = pid
             contextTask = Task { await WindowContext.capture(processID: pid, bundleIdentifier: bundle) }
         }
 
@@ -207,6 +206,13 @@ final class AppState: ObservableObject {
         guard let recording = recorder.stop() else {
             Pill.shared.hide()
             return
+        }
+
+        if let application = NSWorkspace.shared.frontmostApplication,
+           application.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            let pid = application.processIdentifier
+            let bundle = application.bundleIdentifier
+            pasteDestinationTask = Task { await WindowContext.destination(processID: pid, bundleIdentifier: bundle) }
         }
 
         log("⏸ Остановлено, получаю текст…")
@@ -364,7 +370,8 @@ final class AppState: ObservableObject {
         processingRecording = nil
         contextTask?.cancel()
         contextTask = nil
-        contextProcess = nil
+        pasteDestinationTask?.cancel()
+        pasteDestinationTask = nil
         diagnostics.notice("Processing ended")
     }
 
@@ -412,26 +419,17 @@ final class AppState: ObservableObject {
             context = nil
         }
         guard !Task.isCancelled else { return nil }
-        var terms: [String] = []
-        var canPaste = true
-        if let pid = contextProcess {
-            if let context {
-                let matches = await context.matchesDestination(processID: pid)
-                canPaste = matches && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
-                if canPaste {
-                    terms = context.terms
-                    let source = context.lineCount.map { "cmux · \($0) строк · " }
-                        ?? (context.usesVisualText ? "видимый текст · " : "")
-                    log("Контекст окна · \(source)\(terms.count) терминов")
-                    diagnostics.notice("Context read: \(context.lineCount ?? 0, privacy: .public) lines, \(terms.count, privacy: .public) terms")
-                }
-            } else {
-                canPaste = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
-                log("Контекст окна · текст недоступен")
-                diagnostics.notice("Context unavailable")
-            }
+        let terms = context?.terms ?? []
+        if let context {
+            let source = context.lineCount.map { "cmux · \($0) строк · " }
+                ?? (context.usesVisualText ? "видимый текст · " : "")
+            log("Контекст окна · \(source)\(terms.count) терминов")
+            diagnostics.notice("Context read: \(context.lineCount ?? 0, privacy: .public) lines, \(terms.count, privacy: .public) terms")
+        } else if contextTask != nil {
+            log("Контекст окна · текст недоступен")
+            diagnostics.notice("Context unavailable")
         }
-        guard !Task.isCancelled else { return nil }
+
         let isLatest = generation == gen
 
         if !candidates.isEmpty {
@@ -461,12 +459,7 @@ final class AppState: ObservableObject {
         if isLatest {
             self.log("✅ \"\(String(clean.prefix(60)))\"  [\(used)/\(limit) слов]")
             Pill.shared.showResult(clean)
-            if canPaste {
-                await self.injectText(clean, gen: gen, context: context, destination: contextProcess)
-            } else {
-                self.log("Окно или панель сменились · текст сохранён в истории")
-                diagnostics.notice("Paste skipped: destination changed")
-            }
+            await self.injectText(clean, gen: gen)
         } else {
             // Новая запись уже стартовала — не вставляем, чтобы не уронить текст
             // в чужой контекст. Транскрипт уже в истории, можно скопировать кликом.
@@ -543,17 +536,30 @@ final class AppState: ObservableObject {
         return ("✨ Полировка → OpenAI \(settings.model) (текст \(len) симв.)", true)
     }
 
-    private func injectText(_ text: String, gen: Int, context: WindowContext.Capture?, destination: pid_t?) async {
-        let processID = destination ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
-        if let processID, processID != ProcessInfo.processInfo.processIdentifier {
-            await Injector.paste(text) {
-                if let context, !(await context.matchesDestination(processID: processID)) { return false }
-                return self.generation == gen && NSWorkspace.shared.frontmostApplication?.processIdentifier == processID
+    private func injectText(_ text: String, gen: Int) async {
+        let destination: WindowContext.Destination?
+        if let pasteDestinationTask {
+            destination = await awaitWithinDeadline(pasteDestinationTask, seconds: 1) ?? nil
+        } else {
+            destination = nil
+        }
+        guard !Task.isCancelled else { return }
+        if let destination {
+            let posted = await Injector.paste(text) {
+                guard self.generation == gen else { return false }
+                return await destination.matches()
+            }
+            if posted {
+                diagnostics.notice("Paste shortcut sent")
+            } else if !Task.isCancelled {
+                Injector.copy(text)
+                log("Автовставка недоступна · текст скопирован в буфер обмена")
+                diagnostics.notice("Paste unavailable, copied to clipboard")
             }
         } else {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
+            Injector.copy(text)
             log("Текст скопирован в буфер обмена")
+            diagnostics.notice("Copied to clipboard: no verified paste destination")
         }
     }
 
@@ -564,14 +570,16 @@ final class AppState: ObservableObject {
     func refreshPermissions(forced: Bool = false) async {
         let newMic    = AVAudioApplication.shared.recordPermission == .granted
         let newAX     = AXIsProcessTrusted()
+        let newScreen = CGPreflightScreenCaptureAccess()
         if !hotkey.isActive { _ = hotkey.start() }
         let newHotkey = hotkey.isActive
 
-        let changed = newMic != micOK || newAX != axOK || newHotkey != hotkeyOK
+        let changed = newMic != micOK || newAX != axOK || newHotkey != hotkeyOK || newScreen != screenCaptureOK
         micOK = newMic; axOK = newAX; hotkeyOK = newHotkey
+        if screenCaptureOK != newScreen { screenCaptureOK = newScreen }
 
         if changed || forced {
-            let status = "mic:\(micOK ? "✓" : "✗")  ax:\(axOK ? "✓" : "✗")  hotkey:\(hotkeyOK ? "✓" : "✗")"
+            let status = "mic:\(micOK ? "✓" : "✗")  ax:\(axOK ? "✓" : "✗")  hotkey:\(hotkeyOK ? "✓" : "✗")  screen:\(screenCaptureOK ? "✓" : "✗")"
             log(forced ? "🔄 Проверено: \(status)" : "Perms  \(status)")
         }
 
@@ -601,6 +609,16 @@ final class AppState: ObservableObject {
         // Old com.apple.preference.security triggers a legacy redirect, causing 20-30s delay.
         NSWorkspace.shared.open(
             URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility")!
+        )
+    }
+
+    func requestScreenCapture() {
+        screenCaptureOK = CGRequestScreenCaptureAccess()
+    }
+
+    func openScreenCaptureSettings() {
+        NSWorkspace.shared.open(
+            URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture")!
         )
     }
 

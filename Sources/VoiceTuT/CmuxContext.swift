@@ -65,7 +65,6 @@ enum CmuxContext {
     }
 
     struct Capture: Sendable {
-        let target: Target
         let lineCount: Int
         let terms: [String]
     }
@@ -81,12 +80,15 @@ enum CmuxContext {
         let text: String
     }
 
-    static func focusedTerminal() -> Target? {
+    static func focusedSurface() -> Target? {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
-        guard let data = run(["--json", "identify", "--no-caller"]),
-              let target = try? decoder.decode(Identity.self, from: data).focused,
-              target.surfaceType == "terminal" else { return nil }
+        guard let data = run(["--json", "identify", "--no-caller"]) else { return nil }
+        return try? decoder.decode(Identity.self, from: data).focused
+    }
+
+    static func focusedTerminal() -> Target? {
+        guard let target = focusedSurface(), target.surfaceType == "terminal" else { return nil }
         return target
     }
 
@@ -101,7 +103,7 @@ enum CmuxContext {
               screen.windowRef == target.windowRef, screen.workspaceRef == target.workspaceRef,
               screen.surfaceRef == target.surfaceRef else { return nil }
         let lines = recentLines(in: screen.text)
-        return Capture(target: target, lineCount: lines.count, terms: terms(in: lines))
+        return Capture(lineCount: lines.count, terms: terms(in: lines))
     }
 
     private static func run(_ arguments: [String]) -> Data? {

@@ -1,4 +1,3 @@
-import CoreGraphics
 import SwiftUI
 import AppKit
 
@@ -275,6 +274,7 @@ struct MainView: View {
                 badge("Микрофон", ok: app.micOK)
                 badge("Accessibility", ok: app.axOK)
                 badge("Хоткей", ok: app.hotkeyOK)
+                badge("Доступ к экрану", ok: app.screenCaptureOK)
             }
 
             if !app.micOK {
@@ -294,6 +294,18 @@ struct MainView: View {
                         .buttonStyle(.borderedProminent).controlSize(.mini)
                 }
                 .padding(8).background(Color.orange.opacity(0.1)).cornerRadius(6)
+            }
+
+            if !app.screenCaptureOK {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Доступ к экрану нужен для чтения текста со снимка активного окна.")
+                        .font(.system(size: 10)).foregroundColor(.secondary)
+                    HStack(spacing: 8) {
+                        Button("Разрешить доступ к экрану") { app.requestScreenCapture() }
+                        Button("Открыть системные настройки") { app.openScreenCaptureSettings() }
+                    }
+                    .controlSize(.small)
+                }
             }
 
             if !app.hotkeyOK {
@@ -981,11 +993,11 @@ struct EditHistorySheet: View {
 
 struct ModelSection: View {
     @ObservedObject private var manager = ModelManager.shared
+    @ObservedObject private var app = AppState.shared
     @AppStorage(WindowContext.preferenceKey) private var useWindowContext = false
     @AppStorage(Vocabulary.contextLearningKey) private var learnFromContext = true
     @AppStorage(VisualWindowContext.preferenceKey) private var visualSelection = ""
     @AppStorage(VisualWindowContext.previousChromeKey) private var previousChromeEnabled = false
-    @State private var screenAccessGranted = CGPreflightScreenCaptureAccess()
     @State private var showOnboarding = false
 
     private var visualMode: VisualWindowContext.Mode {
@@ -1038,18 +1050,11 @@ struct ModelSection: View {
                     Text("VoiceTuT берёт один кадр активного окна для подсказки по написанию. Кадр и распознанный текст обрабатываются в памяти Mac.")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
-                    if !screenAccessGranted {
-                        HStack {
-                            Button("Разрешить доступ к экрану") {
-                                screenAccessGranted = CGRequestScreenCaptureAccess()
-                            }
-                            Button("Открыть системные настройки") {
-                                if let url = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture") {
-                                    NSWorkspace.shared.open(url)
-                                }
-                            }
-                        }
-                        .controlSize(.small)
+                    if !app.screenCaptureOK {
+                        Button("Разрешить доступ к экрану") { app.requestScreenCapture() }
+                            .controlSize(.small)
+                        Button("Открыть системные настройки") { app.openScreenCaptureSettings() }
+                            .controlSize(.small)
                     }
                 }
                 Toggle("Автоматически пополнять словарь", isOn: $learnFromContext)
@@ -1061,10 +1066,6 @@ struct ModelSection: View {
                         .foregroundStyle(.secondary)
                 }
             }
-        }
-        .onAppear { screenAccessGranted = CGPreflightScreenCaptureAccess() }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            screenAccessGranted = CGPreflightScreenCaptureAccess()
         }
         .sheet(isPresented: $showOnboarding) {
             OnboardingView { showOnboarding = false }

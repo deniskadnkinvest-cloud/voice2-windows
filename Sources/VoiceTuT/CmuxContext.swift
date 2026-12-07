@@ -12,11 +12,12 @@ enum CmuxContext {
     )
     private static let contextualAliases: [String: (canonical: String, aliases: [String])] = [
         "api": ("API", ["апи", "эй пи ай"]),
+        "claude": ("Claude", ["клод", "клауд", "клауде"]),
         "cmux": ("cmux", ["смюкс", "кмюкс", "смакс", "симукс"]),
         "codex": ("Codex", ["кодекс", "кодекса"]),
         "docker": ("Docker", ["докер", "докера"]),
         "github": ("GitHub", ["гитхаб", "гит хаб"]),
-        "huggingface": ("Hugging Face", ["hugen face", "huggen face", "хаггинг фейс", "хагинг фейс"]),
+        "huggingface": ("Hugging Face", ["hugen face", "huggen face", "haggen face", "хаггинг фейс", "хагинг фейс"]),
         "playwright": ("Playwright", ["playwrite", "play write", "плейрайт", "плей райт"]),
         "openrouter": ("OpenRouter", ["опен роутер", "оупен роутер", "опен рутер"]),
         "speakingclub": ("Speaking Club", ["спикинг клаб", "спикинг клуб"]),
@@ -35,6 +36,15 @@ enum CmuxContext {
         pattern: #"(?<![\p{L}\p{N}])cmux(?![\p{L}\p{N}])"#, options: .caseInsensitive
     )
     private static let word = try! NSRegularExpression(pattern: #"[\p{L}\p{M}\p{N}]+"#)
+
+    struct Correction: Hashable, Codable, Sendable {
+        let raw: String
+        let canonical: String
+
+        static func key(_ text: String) -> String {
+            text.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
+        }
+    }
 
     struct Target: Decodable, Equatable, Sendable {
         let windowRef: String
@@ -175,8 +185,13 @@ enum CmuxContext {
         return phrases + words
     }
 
-    static func apply(_ terms: [String], to transcript: String) -> String {
-        guard !terms.isEmpty else { return transcript }
+    static func apply(_ terms: [String], to transcript: String, learned: [Correction] = []) -> String {
+        resolve(terms, in: transcript, learned: learned).text
+    }
+
+    static func resolve(_ terms: [String], in transcript: String, learned: [Correction] = [])
+        -> (text: String, observations: Set<Correction>) {
+        guard !terms.isEmpty || !learned.isEmpty else { return (transcript, []) }
         var text = transcript
         if terms.contains(where: { $0.lowercased() == "cmux" }) {
             text = insertInTerminal.stringByReplacingMatches(
@@ -201,8 +216,19 @@ enum CmuxContext {
                 if !hasCyrillic(alias) { latinAliases.insert(compact(alias)) }
             }
         }
+        let visible = Set(terms.map(compact))
+        if visible.contains("claude"), visible.contains("codex") {
+            for alias in ["cloud codex", "clot codex", "клауде кодекс", "клод кодекс"] {
+                spellings[sound(alias), default: []].insert("Claude, Codex")
+                if !hasCyrillic(alias) { latinAliases.insert(compact(alias)) }
+            }
+        }
+        let learnedByRaw = Dictionary(grouping: learned) { Correction.key($0.raw) }
+        var observations = Set<Correction>()
         let matches = word.matches(in: text, range: NSRange(text.startIndex..., in: text))
         let isRussianDictation = hasCyrillic(text)
+        let dictationKey = Correction.key(text.trimmingCharacters(in: .whitespacesAndNewlines
+            .union(CharacterSet(charactersIn: ".,!?…"))))
         let original = text as NSString
         let result = NSMutableString(string: text)
         var index = matches.count - 1
@@ -217,9 +243,12 @@ enum CmuxContext {
                 guard spoken.count <= 40,
                       spoken.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || CharacterSet.whitespaces.contains($0) })
                 else { continue }
-                let key = sound(spoken)
-                guard let choices = spellings[key], choices.count == 1,
-                      let canonical = choices.first else { continue }
+                let rawKey = Correction.key(spoken)
+                let contextual = spellings[sound(spoken)] ?? []
+                let remembered = Set(learnedByRaw[rawKey, default: []].map(\.canonical))
+                if !contextual.isEmpty && !remembered.isEmpty && contextual != remembered { continue }
+                let choices = contextual.union(remembered)
+                guard choices.count == 1, let canonical = choices.first else { continue }
                 guard let boundary = Range(span, in: text) else { continue }
                 let before = text[..<boundary.lowerBound]
                 let after = text[boundary.upperBound...]
@@ -247,17 +276,30 @@ enum CmuxContext {
                             .contains(previous) else { continue }
                     }
                 }
-                let isLatinName = isRussianDictation
-                    && ((canonical.filter(\.isUppercase).count > 1 && compact(spoken) == compact(canonical))
-                        || latinAliases.contains(compact(spoken)))
+                let explicitAlias = latinAliases.contains(compact(spoken)) || !remembered.isEmpty
+                let isLatinName = (explicitAlias && (isRussianDictation || dictationKey == rawKey))
+                    || (isRussianDictation && canonical.filter(\.isUppercase).count > 1
+                        && compact(spoken) == compact(canonical))
                 guard cyrillic || isLatinName else { continue }
                 result.replaceCharacters(in: span, with: canonical)
+                // Short everyday homonyms still need the active window. A correction
+                // covering multiple tools is also only valid in its immediate context.
+                let mixedCaseToken = canonical.split(whereSeparator: \.isWhitespace).contains {
+                    $0.dropFirst().contains(where: \.isUppercase) && $0.contains(where: \.isLowercase)
+                }
+                let distinctiveName = mixedCaseToken || contextualAliases[compact(canonical)] != nil
+                let contextOnly = ["API", "Codex", "Docker", "Tribute"].contains(canonical)
+                    || (canonical == "Claude" && rawKey != "клауде")
+                if !contextual.isEmpty, remembered.isEmpty, distinctiveName, !contextOnly,
+                   !canonical.contains(","), rawKey != Correction.key(canonical), rawKey.count >= 5 {
+                    observations.insert(Correction(raw: rawKey, canonical: canonical))
+                }
                 count = index - start + 1
                 break
             }
             index -= count
         }
-        return result as String
+        return (result as String, observations)
     }
 
     private static func compact(_ text: String) -> String {

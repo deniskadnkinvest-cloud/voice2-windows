@@ -4,6 +4,8 @@ struct VocabularyTerm: Identifiable, Codable, Equatable {
     var id = UUID()
     var canonical: String
     var aliases: [String]
+    var contextAliases: [String]?
+    var learnedFromContext: Bool?
 
     init(id: UUID = UUID(), canonical: String, aliases: [String] = []) {
         self.id = id
@@ -24,6 +26,26 @@ struct VocabularyCandidate: Identifiable, Codable, Equatable {
 @MainActor
 final class Vocabulary: ObservableObject {
     static let shared = Vocabulary()
+    static let contextLearningKey = "v2.vocabulary.learnFromContext"
+
+    private struct Observation: Codable {
+        var canonical: String
+        var count: Int
+        var updated: Date
+    }
+    private let defaults: UserDefaults
+    private let observationsKey = "v2.vocabulary.contextObservations"
+    private var observations: [String: Observation] = [:]
+
+    var contextAliases: [CmuxContext.Correction] {
+        terms.flatMap { term in
+            (term.contextAliases ?? []).map { .init(raw: $0, canonical: term.canonical) }
+        }
+    }
+
+    var configuredTerms: [String] {
+        terms.filter { $0.learnedFromContext != true }.map(\.canonical)
+    }
 
     @Published var terms: [VocabularyTerm] = [] {
         didSet { save() }
@@ -45,13 +67,18 @@ final class Vocabulary: ObservableObject {
     private let storageKey = "v2.vocabulary"
     private let candidatesKey = "v2.vocabulary.candidates"
 
-    private init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         load()
         loadCandidates()
+        if let data = defaults.data(forKey: observationsKey),
+           let saved = try? JSONDecoder().decode([String: Observation].self, from: data) {
+            observations = saved
+        }
     }
 
     private func load() {
-        guard let data = UserDefaults.standard.data(forKey: storageKey),
+        guard let data = defaults.data(forKey: storageKey),
               let decoded = try? JSONDecoder().decode([VocabularyTerm].self, from: data)
         else { return }
         terms = decoded
@@ -59,11 +86,11 @@ final class Vocabulary: ObservableObject {
 
     private func save() {
         guard let data = try? JSONEncoder().encode(terms) else { return }
-        UserDefaults.standard.set(data, forKey: storageKey)
+        defaults.set(data, forKey: storageKey)
     }
 
     private func loadCandidates() {
-        guard let data = UserDefaults.standard.data(forKey: candidatesKey),
+        guard let data = defaults.data(forKey: candidatesKey),
               let decoded = try? JSONDecoder().decode([VocabularyCandidate].self, from: data)
         else { return }
         candidates = decoded
@@ -71,7 +98,7 @@ final class Vocabulary: ObservableObject {
 
     private func saveCandidates() {
         guard let data = try? JSONEncoder().encode(candidates) else { return }
-        UserDefaults.standard.set(data, forKey: candidatesKey)
+        defaults.set(data, forKey: candidatesKey)
     }
 
     func add(canonical: String, aliases: [String] = []) {
@@ -84,13 +111,63 @@ final class Vocabulary: ObservableObject {
     }
 
     func remove(_ term: VocabularyTerm) {
+        for alias in term.contextAliases ?? [] {
+            observations[CmuxContext.Correction.key(alias)] = Observation(canonical: term.canonical, count: -1, updated: Date())
+        }
         terms.removeAll { $0.id == term.id }
+        saveObservations()
+    }
+
+    @discardableResult
+    func observeContext(_ corrections: Set<CmuxContext.Correction>) -> Int {
+        guard defaults.object(forKey: Self.contextLearningKey) as? Bool != false, !corrections.isEmpty else { return 0 }
+        let now = Date()
+        observations = observations.filter { now.timeIntervalSince($0.value.updated) < 30 * 86_400 }
+        let groups = Dictionary(grouping: corrections) { CmuxContext.Correction.key($0.raw) }
+        let existing = terms.flatMap { [$0.canonical] + $0.aliases + ($0.contextAliases ?? []) }
+        let reserved = Set((existing + Self.productTerms.map(\.0)).map(CmuxContext.Correction.key))
+        var added = 0
+        for (raw, sightings) in groups where !reserved.contains(raw) {
+            guard observations[raw]?.count != -1 else { continue }
+            let names = Set(sightings.map(\.canonical))
+            guard names.count == 1, let canonical = names.first,
+                  observations[raw].map({ $0.canonical == canonical }) != false else {
+                observations[raw] = Observation(canonical: "", count: -1, updated: now)
+                continue
+            }
+            let count = (observations[raw]?.count ?? 0) + 1
+            if count >= 3 {
+                if let index = terms.firstIndex(where: { $0.canonical.caseInsensitiveCompare(canonical) == .orderedSame }) {
+                    terms[index].contextAliases = (terms[index].contextAliases ?? []) + [raw]
+                } else {
+                    var term = VocabularyTerm(canonical: canonical)
+                    term.contextAliases = [raw]
+                    term.learnedFromContext = true
+                    terms.insert(term, at: 0)
+                }
+                observations.removeValue(forKey: raw)
+                added += 1
+            } else {
+                observations[raw] = Observation(canonical: canonical, count: count, updated: now)
+            }
+        }
+        saveObservations()
+        return added
+    }
+
+    private func saveObservations() {
+        if observations.count > 256 {
+            let recent = observations.sorted { $0.value.updated > $1.value.updated }.prefix(256)
+            observations = Dictionary(uniqueKeysWithValues: recent.map { ($0.key, $0.value) })
+        }
+        guard let data = try? JSONEncoder().encode(observations) else { return }
+        defaults.set(data, forKey: observationsKey)
     }
 
     // Whisper initial prompt — comma-separated list of canonical forms.
     // whisper.cpp uses this as decoder context so it leans toward these spellings.
     func whisperPrompt() -> String {
-        terms.map { $0.canonical }.joined(separator: ", ")
+        configuredTerms.joined(separator: ", ")
     }
 
     // Post-processing: replace any alias occurrence with the canonical form.
@@ -117,7 +194,7 @@ final class Vocabulary: ObservableObject {
         guard !c.isEmpty else { return }
 
         // Already a known term — auto-merge raw as alias.
-        if let idx = terms.firstIndex(where: { $0.canonical.lowercased() == c.lowercased() }) {
+        if let idx = terms.firstIndex(where: { $0.learnedFromContext != true && $0.canonical.lowercased() == c.lowercased() }) {
             if !r.isEmpty,
                r.lowercased() != c.lowercased(),
                !terms[idx].aliases.contains(where: { $0.lowercased() == r.lowercased() }) {

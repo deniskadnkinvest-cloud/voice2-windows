@@ -55,6 +55,42 @@ struct CmuxContextRegression {
         precondition(CmuxContext.apply(tools, to: ordinaryWords) == ordinaryWords)
         let command = "Запусти docker compose и проверь /opt/docker/config и /usr/bin/playwrite."
         precondition(CmuxContext.apply(tools, to: command) == command)
+        let names = CmuxContext.terms(in: "Hugging Face, Claude, Codex, Playwright.")
+        precondition(CmuxContext.apply(names, to: "Модели Haggen Face. Подписки Clot Codex или Cloud Codex.") ==
+                     "Модели Hugging Face. Подписки Claude, Codex или Claude, Codex.")
+        precondition(CmuxContext.apply(names, to: "Продлим клауде и обсудим CloudDocker Codex.") ==
+                     "Продлим Claude и обсудим CloudDocker Codex.")
+        precondition(CmuxContext.apply(names, to: "Haggen Face.") == "Hugging Face.")
+        precondition(CmuxContext.resolve(names, in: "Продлим Клод и клауде.").observations ==
+                     [.init(raw: "клауде", canonical: "Claude")])
+
+        let domain = "VoiceTuT.ContextRegression.\(UUID())"
+        let defaults = UserDefaults(suiteName: domain)!
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let repeated = "Проверим Нимбус Кит, Нимбус Кит."
+        let correction = CmuxContext.resolve(["NimbusKit"], in: repeated)
+        precondition(correction.text == "Проверим NimbusKit, NimbusKit." && correction.observations.count == 1)
+        precondition(CmuxContext.resolve(["NimbusKit", "Nimbus Kit"], in: repeated).observations.isEmpty)
+        let genericTitle = CmuxContext.resolve(["Test Plan"], in: "Проверим тест план.")
+        precondition(genericTitle.text == "Проверим Test Plan." && genericTitle.observations.isEmpty)
+        let vocab = Vocabulary(defaults: defaults)
+        precondition(vocab.observeContext(correction.observations) == 0)
+        precondition(vocab.observeContext(correction.observations) == 0 && vocab.contextAliases.isEmpty)
+        let reopened = Vocabulary(defaults: defaults)
+        precondition(reopened.observeContext(correction.observations) == 1)
+        let persisted = Vocabulary(defaults: defaults)
+        precondition(persisted.configuredTerms.isEmpty && persisted.whisperPrompt().isEmpty)
+        precondition(CmuxContext.apply([], to: repeated, learned: persisted.contextAliases) == correction.text)
+        precondition(CmuxContext.apply(["Nimbus Kit"], to: repeated, learned: persisted.contextAliases) == repeated)
+        persisted.remove(persisted.terms[0])
+        for _ in 0..<3 { precondition(persisted.observeContext(correction.observations) == 0) }
+        defaults.set(false, forKey: Vocabulary.contextLearningKey)
+        let second: Set<CmuxContext.Correction> = [.init(raw: "хагген фейс", canonical: "Hugging Face")]
+        for _ in 0..<3 { precondition(persisted.observeContext(second) == 0) }
+        defaults.set(true, forKey: Vocabulary.contextLearningKey)
+        let conflict: Set<CmuxContext.Correction> = [.init(raw: "хагген фейс", canonical: "HaggenFace")]
+        precondition(persisted.observeContext(second) == 0 && persisted.observeContext(conflict) == 0)
+        for _ in 0..<3 { precondition(persisted.observeContext(second) == 0) }
         print("cmux context window, mixed-script correction and ambiguity guards passed.")
     }
 }

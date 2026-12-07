@@ -216,7 +216,7 @@ final class AppState: ObservableObject {
 
         // Snapshot vocabulary + polisher settings on the main actor before detaching.
         let whisperPrompt = Vocabulary.shared.whisperPrompt()
-        let canonicalTerms = Vocabulary.shared.terms.map { $0.canonical }
+        let canonicalTerms = Vocabulary.shared.configuredTerms
         let polishSettings = Polisher.loadSettings()
         let skipPolish = shiftHeldAtStart || !NetworkMonitor.shared.isOnline
 
@@ -289,7 +289,7 @@ final class AppState: ObservableObject {
 
             guard reason.1 else {
                 // Без полировки — вставляем быстрый текст сразу.
-                if await self.finishJob(text: baseText, gen: gen, candidates: []) != nil {
+                if await self.finishJob(text: baseText, recognized: raw ?? baseText, gen: gen, candidates: []) != nil {
                     try? FileManager.default.removeItem(at: recording.url)
                 }
                 return
@@ -314,12 +314,12 @@ final class AppState: ObservableObject {
             if let result = polished {
                 // Облако успело — вставляем отполированный текст.
                 await MainActor.run { Pill.shared.setCloudInFlight(false) }
-                if await self.finishJob(text: result.text, gen: gen, candidates: result.candidates) != nil {
+                if await self.finishJob(text: result.text, recognized: raw ?? baseText, gen: gen, candidates: result.candidates) != nil {
                     try? FileManager.default.removeItem(at: recording.url)
                 }
             } else {
                 // Дедлайн вышел — вставляем быстрый текст немедленно.
-                let finished = await self.finishJob(text: baseText, gen: gen, candidates: [])
+                let finished = await self.finishJob(text: baseText, recognized: raw ?? baseText, gen: gen, candidates: [])
                 guard let finished else {
                     polishTask.cancel()
                     return
@@ -336,7 +336,7 @@ final class AppState: ObservableObject {
                         for c in result.candidates {
                             Vocabulary.shared.recordCandidate(canonical: c.canonical, raw: c.raw)
                         }
-                        let polished = CmuxContext.apply(finished.terms, to: result.text)
+                        let polished = CmuxContext.apply(finished.terms, to: result.text, learned: Vocabulary.shared.contextAliases)
                             .trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !polished.isEmpty, polished != finished.text else { return }
                         self.updateHistoryText(id: finished.id, to: polished)
@@ -403,7 +403,7 @@ final class AppState: ObservableObject {
     }
 
     @MainActor @discardableResult
-    private func finishJob(text: String, gen: Int, candidates: [Polisher.Candidate]) async -> FinishedDictation? {
+    private func finishJob(text: String, recognized: String, gen: Int, candidates: [Polisher.Candidate]) async -> FinishedDictation? {
         let context = await contextTask?.value
         guard !Task.isCancelled else { return nil }
         var terms: [String] = []
@@ -432,7 +432,9 @@ final class AppState: ObservableObject {
             self.log("📚 \(candidates.count) кандидат(ов) в словарь")
         }
 
-        let adjusted = CmuxContext.apply(terms, to: text)
+        let savedAliases = Vocabulary.shared.contextAliases
+        let result = CmuxContext.resolve(terms, in: text, learned: savedAliases)
+        let adjusted = result.text
         if adjusted != text {
             log("Написание уточнено по контексту окна")
             diagnostics.notice("Context adjusted transcription")
@@ -464,6 +466,15 @@ final class AppState: ObservableObject {
             self.log("💾 Фоновая запись готова, добавлена в историю (новая запись активна — не вставляем)")
         }
         guard !Task.isCancelled else { return nil }
+        if entryID != nil, !terms.isEmpty {
+            let observations = recognized == text ? result.observations
+                : CmuxContext.resolve(terms, in: recognized, learned: savedAliases).observations
+            let learned = Vocabulary.shared.observeContext(observations)
+            if learned > 0 {
+                log("Словарь пополнен по контексту · \(learned)")
+                diagnostics.notice("Learned \(learned, privacy: .public) vocabulary aliases")
+            }
+        }
         return entryID.map { FinishedDictation(id: $0, text: clean, terms: terms) }
     }
 

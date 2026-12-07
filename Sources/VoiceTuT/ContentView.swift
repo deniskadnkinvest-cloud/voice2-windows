@@ -602,8 +602,9 @@ struct VocabularySection: View {
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(term.canonical)
                                         .font(.system(size: 11, weight: .medium))
-                                    if !term.aliases.isEmpty {
-                                        Text(term.aliases.joined(separator: ", "))
+                                    let aliases = term.aliases + (term.contextAliases ?? [])
+                                    if !aliases.isEmpty {
+                                        Text(aliases.joined(separator: ", "))
                                             .font(.system(size: 10))
                                             .foregroundColor(.secondary)
                                             .lineLimit(2)
@@ -980,6 +981,7 @@ struct EditHistorySheet: View {
 struct ModelSection: View {
     @ObservedObject private var manager = ModelManager.shared
     @AppStorage(WindowContext.preferenceKey) private var useWindowContext = false
+    @AppStorage(Vocabulary.contextLearningKey) private var learnFromContext = true
     @State private var showOnboarding = false
 
     var body: some View {
@@ -1015,6 +1017,14 @@ struct ModelSection: View {
                 Text("Перед вставкой VoiceTuT уточняет написание по тексту, доступному в этом окне. Обработка проходит на Mac.")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
+                Toggle("Автоматически пополнять словарь", isOn: $learnFromContext)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                if learnFromContext {
+                    Text("После трёх совпадений в отдельных диктовках VoiceTuT запоминает вариант распознавания и использует его в других окнах.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
             }
         }
         .sheet(isPresented: $showOnboarding) {

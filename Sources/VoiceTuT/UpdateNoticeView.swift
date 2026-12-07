@@ -76,22 +76,24 @@ struct UpdateNoticeView: View {
         .foregroundStyle(PlanetTheme.ink)
         .padding(26)
         .frame(width: 436)
-        .background(alignment: .topTrailing) {
+        .background {
             LinearGradient(colors: [Color(red: 0.16, green: 0.13, blue: 0.22), PlanetTheme.canvas],
                            startPoint: .topLeading, endPoint: .bottomTrailing)
-            if release != nil, let illustration = PlanetTheme.illustration {
-                Image(nsImage: illustration)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: 380, height: 190)
-                    .clipped()
-                    .opacity(0.70)
-                    .mask {
-                        RadialGradient(colors: [.black, .black.opacity(0.78), .clear],
-                                       center: UnitPoint(x: 0.82, y: 0.23),
-                                       startRadius: 24, endRadius: 207)
+                .overlay(alignment: .topTrailing) {
+                    if release != nil, let illustration = PlanetTheme.illustration {
+                        Image(nsImage: illustration)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 380, height: 218, alignment: .topTrailing)
+                            .clipped()
+                            .opacity(0.70)
+                            .mask {
+                                RadialGradient(colors: [.black, .black.opacity(0.78), .clear],
+                                               center: UnitPoint(x: 0.82, y: 0.23),
+                                               startRadius: 24, endRadius: 174)
+                            }
                     }
-            }
+                }
         }
         .clipShape(.rect(cornerRadius: 22))
         .overlay {

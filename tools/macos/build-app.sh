@@ -11,6 +11,7 @@ app=$1
 cd "$(dirname "$0")/../.."
 [[ ! -e $app && $(uname -m) == arm64 ]]
 runtime=${VOICETUT_TINYASR_DIR:-"$HOME/Library/Application Support/VoiceTuT/tinyasr"}
+xcrun lipo "$runtime/tinyasr-stream" -verify_arch arm64
 sign=${VOICETUT_CODESIGN_IDENTITY:-}
 if [[ -z $sign ]]; then
     if security find-identity -v -p codesigning | grep -q '"Voice2Dev"'; then
@@ -36,7 +37,6 @@ cp -X "$runtime/en-ru-uk.tzf" "$runtime/silero_vad.onnx" "$contents/Resources/ti
 for notice in LICENSE LICENSE-Silero README-upstream.md; do
     if [[ -r "$runtime/$notice" ]]; then cp -X "$runtime/$notice" "$contents/Resources/tinyasr/"; fi
 done
-xcrun lipo -verify_arch arm64 "$contents/Helpers/tinyasr-stream"
 codesign --force --sign "$sign" "$contents/Helpers/tinyasr-stream"
 "$contents/Helpers/tinyasr-stream" "$contents/Resources/tinyasr/en-ru-uk.tzf" \
     "$contents/Resources/tinyasr/silero_vad.onnx" </dev/null

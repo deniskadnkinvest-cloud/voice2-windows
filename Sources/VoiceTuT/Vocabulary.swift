@@ -61,6 +61,7 @@ final class Vocabulary: ObservableObject {
         ("тайни аср", "TinyASR"), ("тини аср", "TinyASR"),
         ("тайниаср", "TinyASR"), ("тиниаср", "TinyASR"),
         ("тени ACR", "TinyASR"), ("тини ACR", "TinyASR"), ("tinyACR", "TinyASR"),
+        ("тени АСР", "TinyASR"), ("тайни АСР", "TinyASR"),
         ("тайни эй эс ар", "TinyASR"), ("тини эй эс ар", "TinyASR"), ("TinyASR", "TinyASR")
     ]
 

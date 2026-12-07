@@ -98,6 +98,25 @@ struct CmuxContextRegression {
         precondition(CmuxContext.apply(codexContext, to: "Открыть кодекс. Обсудить статью с Клодом.") ==
                      "Открыть кодекс. Обсудить статью с Клодом.")
         precondition(CmuxContext.apply([], to: "Мне нужно запустить кодекс.") == "Мне нужно запустить кодекс.")
+        let recognitionScreen = """
+        Сначала Яндекс SpeechKit, при сбое Gemini через Neokens, последним OpenAI Whisper.
+        Файлы модели tinyasr лежат на сервере.
+        """
+        let recognitionNames = CmuxContext.terms(in: recognitionScreen)
+        let mixedTranscript = "Через Gmini, через неокин. Далее OpenAI, VISPR. Тени АСР лежат на сервере."
+        let vocabularyText = Vocabulary.shared.applyAliases(to: mixedTranscript)
+        precondition(CmuxContext.apply(recognitionNames, to: vocabularyText) ==
+                     "Через Gemini, через Neokens. Далее OpenAI, Whisper. TinyASR лежат на сервере.")
+        precondition(CmuxContext.apply(recognitionNames, to: "Проверим GMini, Неокин, Okin и VISPR.") ==
+                     "Проверим Gemini, Neokens, Okin и Whisper.")
+        precondition(CmuxContext.apply(["Gemini", "GminiX"], to: "Проверим Gmini.") == "Проверим Gmini.")
+        precondition(CmuxContext.apply(recognitionNames, to: "Проверим /opt/Gmini/bin и gmini.") ==
+                     "Проверим /opt/Gmini/bin и gmini.")
+        precondition(CmuxContext.apply(["NimbusKit"], to: "Проверим NimbusKt.") == "Проверим NimbusKit.")
+        precondition(CmuxContext.apply(recognitionNames, to: "Check Gmini and VISPR.") == "Check Gmini and VISPR.")
+        let missingLetter = CmuxContext.resolve(["Gemini"], in: "Проверим Gmini.")
+        precondition(missingLetter.text == "Проверим Gemini." && missingLetter.observations.isEmpty)
+        precondition(CmuxContext.apply(["Codex"], to: "Проверим Codec для аудио.") == "Проверим Codec для аудио.")
         print("cmux context window, mixed-script correction and ambiguity guards passed.")
     }
 }

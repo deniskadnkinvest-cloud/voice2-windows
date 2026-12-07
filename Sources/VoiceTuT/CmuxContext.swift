@@ -16,15 +16,18 @@ enum CmuxContext {
         "cmux": ("cmux", ["смюкс", "кмюкс", "смакс", "симукс"]),
         "codex": ("Codex", ["кодекс", "кодекса", "кодес", "кодэкс"]),
         "docker": ("Docker", ["докер", "докера"]),
+        "gemini": ("Gemini", ["джемини", "джеминай"]),
         "github": ("GitHub", ["гитхаб", "гит хаб"]),
         "huggingface": ("Hugging Face", ["hugen face", "huggen face", "haggen face", "хаггинг фейс", "хагинг фейс"]),
         "playwright": ("Playwright", ["playwrite", "play write", "плейрайт", "плей райт"]),
+        "neokens": ("Neokens", ["неокин", "неокен", "неокенс", "neokin"]),
         "openrouter": ("OpenRouter", ["опен роутер", "оупен роутер", "опен рутер"]),
         "speakingclub": ("Speaking Club", ["спикинг клаб", "спикинг клуб"]),
         "miniapp": ("Mini App", ["миниап", "миниапп", "мини апп"]),
         "qurylys": ("Qurylys", ["курылыс", "курылис", "құрылыс"]),
         "tribute": ("Tribute", ["трибют", "трибьют", "трибут"]),
-        "wayforpay": ("WayForPay", ["вей фор пей", "вэй фор пэй", "wave or pay", "way for pay"])
+        "wayforpay": ("WayForPay", ["вей фор пей", "вэй фор пэй", "wave or pay", "way for pay"]),
+        "whisper": ("Whisper", [])
     ]
     private static let insertInTerminal = try! NSRegularExpression(
         pattern: #"(?<![\p{L}\p{N}])(вставить\s+)всему(?=\s+и\s)"#, options: .caseInsensitive
@@ -205,11 +208,15 @@ enum CmuxContext {
         }
         var spellings: [String: Set<String>] = [:]
         var latinAliases = Set<String>()
+        var namesByInitial: [Character: [String: Set<String>]] = [:]
         for term in terms {
             let known = contextualAliases[compact(term)]
             let canonical = known?.canonical ?? term
             let key = sound(term)
             if key.count >= 4 { spellings[key, default: []].insert(canonical) }
+            if term.allSatisfy({ $0.isASCII && $0.isLetter }), key.count >= 5, let initial = key.first {
+                namesByInitial[initial, default: [:]][key, default: []].insert(canonical)
+            }
             for alias in known?.aliases ?? [] {
                 let key = sound(alias)
                 spellings[key, default: []].insert(canonical)
@@ -244,7 +251,19 @@ enum CmuxContext {
                       spoken.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) || CharacterSet.whitespaces.contains($0) })
                 else { continue }
                 let rawKey = Correction.key(spoken)
-                let contextual = spellings[sound(spoken)] ?? []
+                let key = sound(spoken)
+                var contextual = spellings[key] ?? []
+                var nearbyMatch = false
+                if contextual.isEmpty, isRussianDictation, start == index,
+                   spoken.count >= 5, spoken.allSatisfy({ $0.isASCII && $0.isLetter }),
+                   spoken.contains(where: \.isUppercase), contextualAliases[compact(spoken)] == nil,
+                   let initial = key.first, let names = namesByInitial[initial] {
+                    let nearby = Set(names.filter { missingOneLetter(in: key, comparedTo: $0.key) }.values.flatMap { $0 })
+                    if nearby.count == 1, let name = nearby.first, isDistinctiveName(name) {
+                        contextual = nearby
+                        nearbyMatch = true
+                    }
+                }
                 let remembered = Set(learnedByRaw[rawKey, default: []].map(\.canonical))
                 if !contextual.isEmpty && !remembered.isEmpty && contextual != remembered { continue }
                 let choices = contextual.union(remembered)
@@ -279,7 +298,7 @@ enum CmuxContext {
                             .contains(previous) else { continue }
                     }
                 }
-                let explicitAlias = latinAliases.contains(compact(spoken)) || !remembered.isEmpty
+                let explicitAlias = nearbyMatch || latinAliases.contains(compact(spoken)) || !remembered.isEmpty
                 let isLatinName = (explicitAlias && (isRussianDictation || dictationKey == rawKey))
                     || (isRussianDictation && canonical.filter(\.isUppercase).count > 1
                         && compact(spoken) == compact(canonical))
@@ -287,13 +306,9 @@ enum CmuxContext {
                 result.replaceCharacters(in: span, with: canonical)
                 // Short everyday homonyms still need the active window. A correction
                 // covering multiple tools is also only valid in its immediate context.
-                let mixedCaseToken = canonical.split(whereSeparator: \.isWhitespace).contains {
-                    $0.dropFirst().contains(where: \.isUppercase) && $0.contains(where: \.isLowercase)
-                }
-                let distinctiveName = mixedCaseToken || contextualAliases[compact(canonical)] != nil
                 let contextOnly = ["API", "Docker", "Tribute"].contains(canonical) || ambiguousCodex
                     || (canonical == "Claude" && rawKey != "клауде")
-                if !contextual.isEmpty, remembered.isEmpty, distinctiveName, !contextOnly,
+                if !contextual.isEmpty, !nearbyMatch, remembered.isEmpty, isDistinctiveName(canonical), !contextOnly,
                    !canonical.contains(","), rawKey != Correction.key(canonical), rawKey.count >= 5 {
                     observations.insert(Correction(raw: rawKey, canonical: canonical))
                 }
@@ -303,6 +318,18 @@ enum CmuxContext {
             index -= count
         }
         return (result as String, observations)
+    }
+
+    private static func isDistinctiveName(_ canonical: String) -> Bool {
+        contextualAliases[compact(canonical)] != nil || canonical.split(whereSeparator: \.isWhitespace).contains {
+            $0.dropFirst().contains(where: \.isUppercase) && $0.contains(where: \.isLowercase)
+        }
+    }
+
+    private static func missingOneLetter(in heard: String, comparedTo name: String) -> Bool {
+        guard name.count == heard.count + 1 else { return false }
+        let equalPrefix = zip(heard, name).prefix { $0 == $1 }.count
+        return heard.dropFirst(equalPrefix) == name.dropFirst(equalPrefix + 1)
     }
 
     private static func compact(_ text: String) -> String {

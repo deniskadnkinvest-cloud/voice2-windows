@@ -24,6 +24,16 @@ struct CmuxContextRegression {
         precondition(CmuxContext.apply(recent, to: "Please open router settings.") == "Please open router settings.")
         precondition(CmuxContext.apply(recent, to: "Проверить Open Routering.") == "Проверить Open Routering.")
         precondition(Vocabulary.shared.applyAliases(to: "Войс тут и тайни эй эс ар.") == "VoiceTuT и TinyASR.")
+        let chat = "Speaking Club (PR #61)\nКаналы Tribute. Платёж через WayForPay.\nКартинки со словами в Mini App."
+        let chatTerms = CmuxContext.terms(in: chat)
+        let chatInput = "Давай speaking club. Посмотреть трибют, есть ли wave or pay, и картинки в миниап."
+        precondition(CmuxContext.apply(chatTerms, to: chatInput) ==
+                     "Давай Speaking Club. Посмотреть Tribute, есть ли WayForPay, и картинки в Mini App.")
+        precondition(CmuxContext.apply([], to: chatInput) == chatInput)
+        let adjacentTitles = CmuxContext.terms(in: "Клуб OpenAI Speaking Club и Telegram Mini App.")
+        precondition(CmuxContext.apply(adjacentTitles, to: "Давай speaking club и миниап.") ==
+                     "Давай Speaking Club и Mini App.")
+        precondition(CmuxContext.apply(chatTerms, to: "Speaking club and wave or pay.") == "Speaking club and wave or pay.")
         print("cmux context window, mixed-script correction and ambiguity guards passed.")
     }
 }

@@ -4,15 +4,21 @@ import Foundation
 enum CmuxContext {
     static let bundleIdentifier = "com.cmuxterm.app"
     static let preferenceKey = "v2.recognition.cmuxContext"
-    private static let lineLimit = 120
+    static let lineLimit = 120
     private static let termLimit = 64
     private static let executable = URL(fileURLWithPath: "/Applications/cmux.app/Contents/Resources/bin/cmux")
     private static let candidate = try! NSRegularExpression(pattern: #"(?<![\p{L}\p{N}_./@-])[A-Za-z][A-Za-z0-9]{2,31}(?![\p{L}\p{N}_/@-])"#)
+    private static let titlePhrase = try! NSRegularExpression(
+        pattern: #"(?<![\p{L}\p{N}_./@-])(?:[A-Z][A-Za-z0-9]{1,31}[ \t]+){1,2}[A-Z][A-Za-z0-9]{1,31}(?![\p{L}\p{N}_/@-])"#
+    )
     private static let contextualAliases: [String: (canonical: String, aliases: [String])] = [
         "api": ("API", ["апи", "эй пи ай"]),
         "cmux": ("cmux", ["смюкс", "кмюкс", "смакс", "симукс"]),
         "github": ("GitHub", ["гитхаб", "гит хаб"]),
-        "qurylys": ("Qurylys", ["курылыс", "курылис", "құрылыс"])
+        "miniapp": ("Mini App", ["миниап", "миниапп", "мини апп"]),
+        "qurylys": ("Qurylys", ["курылыс", "курылис", "құрылыс"]),
+        "tribute": ("Tribute", ["трибют", "трибьют", "трибут"]),
+        "wayforpay": ("WayForPay", ["вей фор пей", "вэй фор пэй", "wave or pay", "way for pay"])
     ]
     private static let insertInTerminal = try! NSRegularExpression(
         pattern: #"(?<![\p{L}\p{N}])(вставить\s+)всему(?=\s+и\s)"#, options: .caseInsensitive
@@ -25,21 +31,16 @@ enum CmuxContext {
     )
     private static let word = try! NSRegularExpression(pattern: #"[\p{L}\p{M}\p{N}]+"#)
 
-    private struct Focus: Decodable {
-        struct Surface: Decodable {
-            let window_ref: String
-            let workspace_ref: String
-            let surface_ref: String
-            let surface_type: String
-        }
-        let focused: Surface?
+    struct Capture: Sendable {
+        let lineCount: Int
+        let terms: [String]
     }
 
     private struct Screen: Decodable {
         let text: String
     }
 
-    static func capture() async -> [String] {
+    static func capture() async -> Capture? {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 continuation.resume(returning: readActiveTerminal())
@@ -47,18 +48,12 @@ enum CmuxContext {
         }
     }
 
-    private static func readActiveTerminal() -> [String] {
-        let decoder = JSONDecoder()
-        guard let identity = run(["--json", "identify", "--no-caller"]),
-              let focus = (try? decoder.decode(Focus.self, from: identity))?.focused,
-              focus.surface_type == "terminal",
-              let screenData = run([
-                "--json", "read-screen", "--window", focus.window_ref,
-                "--workspace", focus.workspace_ref, "--surface", focus.surface_ref, "--lines", String(lineLimit)
-              ]),
-              let screen = try? decoder.decode(Screen.self, from: screenData)
-        else { return [] }
-        return terms(in: screen.text)
+    private static func readActiveTerminal() -> Capture? {
+        guard let data = run(["--json", "read-screen", "--lines", String(lineLimit)]),
+              let screen = try? JSONDecoder().decode(Screen.self, from: data)
+        else { return nil }
+        let lines = recentLines(in: screen.text)
+        return Capture(lineCount: lines.count, terms: terms(in: lines))
     }
 
     private static func run(_ arguments: [String]) -> Data? {
@@ -77,7 +72,7 @@ enum CmuxContext {
         }
 
         let reader = output.fileHandleForReading
-        let deadline = DispatchTime.now() + .milliseconds(600)
+        let deadline = DispatchTime.now() + .milliseconds(900)
         defer {
             if process.isRunning { kill(process.processIdentifier, SIGKILL) }
             try? reader.close()
@@ -107,25 +102,50 @@ enum CmuxContext {
         return nil
     }
 
+    private static func recentLines(in screen: String) -> ArraySlice<Substring> {
+        var lines = screen.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        if lines.last?.isEmpty == true { lines.removeLast() }
+        return lines.suffix(lineLimit)
+    }
+
     static func terms(in screen: String) -> [String] {
+        terms(in: recentLines(in: screen))
+    }
+
+    private static func terms(in lines: ArraySlice<Substring>) -> [String] {
         var terms: [String] = []
         var seen = Set<String>()
-        for line in screen.split(whereSeparator: \.isNewline).suffix(lineLimit).reversed() {
-            let text = String(line)
-            for match in candidate.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
-                guard let range = Range(match.range, in: text) else { continue }
-                let term = String(text[range])
-                let uppercase = term.filter(\.isUppercase)
-                let isMarked = range.lowerBound > text.startIndex && range.upperBound < text.endIndex
-                    && text[text.index(before: range.lowerBound)] == "\u{60}" && text[range.upperBound] == "\u{60}"
-                let isTitleCase = term.first?.isUppercase == true && term.count >= 5
-                guard isMarked || uppercase.count >= 2 || isTitleCase || contextualAliases[term.lowercased()] != nil
-                else { continue }
-                if seen.insert(term.lowercased()).inserted { terms.append(term) }
+        for line in lines.reversed() {
+            for term in candidates(in: String(line)) {
+                if seen.insert(compact(term)).inserted { terms.append(term) }
                 if terms.count == termLimit { return terms }
             }
         }
         return terms
+    }
+
+    private static func candidates(in text: String) -> [String] {
+        let range = NSRange(text.startIndex..., in: text)
+        let phrases: [String] = titlePhrase.matches(in: text, range: range).reversed().flatMap { match -> [String] in
+            guard let span = Range(match.range, in: text) else { return [] }
+            let words = text[span].split(whereSeparator: \.isWhitespace)
+            let phrase = words.joined(separator: " ")
+            guard words.count == 3 else { return [phrase] }
+            return [phrase, words.suffix(2).joined(separator: " "), words.prefix(2).joined(separator: " ")]
+        }
+
+        let words: [String] = candidate.matches(in: text, range: range).reversed().compactMap { match in
+            guard let span = Range(match.range, in: text) else { return nil }
+            let term = String(text[span])
+            let isMarked = span.lowerBound > text.startIndex && span.upperBound < text.endIndex
+                && text[text.index(before: span.lowerBound)] == "\u{60}" && text[span.upperBound] == "\u{60}"
+            let isTitleCase = term.first?.isUppercase == true && term.count >= 5
+            guard isMarked || term.filter(\.isUppercase).count >= 2
+                    || isTitleCase || contextualAliases[compact(term)] != nil
+            else { return nil }
+            return term
+        }
+        return phrases + words
     }
 
     static func apply(_ terms: [String], to transcript: String) -> String {
@@ -142,13 +162,16 @@ enum CmuxContext {
             }
         }
         var spellings: [String: Set<String>] = [:]
+        var latinAliases = Set<String>()
         for term in terms {
-            let known = contextualAliases[term.lowercased()]
+            let known = contextualAliases[compact(term)]
             let canonical = known?.canonical ?? term
             let key = sound(term)
             if key.count >= 4 { spellings[key, default: []].insert(canonical) }
             for alias in known?.aliases ?? [] {
-                spellings[sound(alias), default: []].insert(canonical)
+                let key = sound(alias)
+                spellings[key, default: []].insert(canonical)
+                if !hasCyrillic(alias) { latinAliases.insert(key) }
             }
         }
         let matches = word.matches(in: text, range: NSRange(text.startIndex..., in: text))
@@ -170,10 +193,10 @@ enum CmuxContext {
                 let key = sound(spoken)
                 guard let choices = spellings[key], choices.count == 1,
                       let canonical = choices.first else { continue }
-                let isSplitLatinName = isRussianDictation && start < index
-                    && canonical.filter(\.isUppercase).count > 1
-                    && spoken.filter { !$0.isWhitespace }.lowercased() == canonical.lowercased()
-                guard hasCyrillic(spoken) || isSplitLatinName else { continue }
+                let isLatinName = isRussianDictation && start < index
+                    && ((canonical.filter(\.isUppercase).count > 1 && compact(spoken) == compact(canonical))
+                        || latinAliases.contains(key))
+                guard hasCyrillic(spoken) || isLatinName else { continue }
                 result.replaceCharacters(in: span, with: canonical)
                 count = index - start + 1
                 break
@@ -181,6 +204,10 @@ enum CmuxContext {
             index -= count
         }
         return result as String
+    }
+
+    private static func compact(_ text: String) -> String {
+        text.filter { !$0.isWhitespace }.lowercased()
     }
 
     private static func hasCyrillic(_ text: String) -> Bool {

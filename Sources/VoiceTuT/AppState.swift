@@ -38,7 +38,7 @@ final class AppState: ObservableObject {
 
     private let recorder = Recorder()
     private let hotkey   = Hotkey()
-    private var contextTerms: Task<[String], Never>?
+    private var contextTerms: Task<CmuxContext.Capture?, Never>?
     private var timer: Timer?
     private var seconds = 0
 
@@ -262,9 +262,16 @@ final class AppState: ObservableObject {
                 return
             }
 
-            let termsFromPanel = await contextTerms?.value ?? []
+            let capturedContext = await contextTerms?.value
+            let termsFromPanel = capturedContext?.terms ?? []
             if contextTerms != nil {
-                await MainActor.run { self.log("Контекст cmux · \(termsFromPanel.count) терминов") }
+                await MainActor.run {
+                    if let capturedContext {
+                        self.log("Контекст cmux · прочитано \(capturedContext.lineCount) из \(CmuxContext.lineLimit) строк · \(termsFromPanel.count) терминов")
+                    } else {
+                        self.log("Контекст cmux · панель не прочитана")
+                    }
+                }
             }
             let fastText = CmuxContext.apply(termsFromPanel, to: baseText)
             if fastText != baseText {

@@ -23,10 +23,7 @@ enum PillPhase: Equatable {
 
 final class PillState: ObservableObject {
     @MainActor @Published var phase: PillPhase = .idle
-    @MainActor @Published var cloudInFlight: Bool = false
-    @MainActor @Published var offline: Bool = false
-    @MainActor @Published var willSkipPolish: Bool = false
-    @MainActor @Published var queueCount: Int = 0  // background jobs (whisper/polish) still processing
+    @MainActor @Published var queueCount: Int = 0
 }
 
 // MARK: - Floating panel
@@ -85,27 +82,6 @@ final class Pill {
         // No reposition() here — preserves user's dragged location
         panel.orderFrontRegardless()
         startKeepOnTop()
-    }
-
-    func setCloudInFlight(_ active: Bool) {
-        Task { @MainActor in
-            self.state.cloudInFlight = active
-            if active { self.panel.orderFrontRegardless() }
-        }
-    }
-
-    func setOffline(_ offline: Bool) {
-        Task { @MainActor in
-            self.state.offline = offline
-            if self.panel.isVisible { self.panel.orderFrontRegardless() }
-        }
-    }
-
-    func setWillSkipPolish(_ skip: Bool) {
-        Task { @MainActor in
-            self.state.willSkipPolish = skip
-            if self.panel.isVisible { self.panel.orderFrontRegardless() }
-        }
     }
 
     func setQueueCount(_ n: Int) {
@@ -229,13 +205,13 @@ struct PillView: View {
     @AppStorage(PillView.opacityPreferenceKey) private var overlayOpacity = 1.0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private enum Activity { case ready, recording, processing, sending, done, error }
+    private enum Activity { case ready, recording, processing, done, error }
 
     private var activity: Activity {
         switch state.phase {
         case .idle: state.queueCount > 0 ? .processing : .ready
         case .recording: .recording
-        case .transcribing: state.cloudInFlight ? .sending : .processing
+        case .transcribing: .processing
         case .done: .done
         case .error: .error
         }
@@ -281,8 +257,6 @@ struct PillView: View {
             }
         case .processing:
             ProgressView().controlSize(.large).tint(rim)
-        case .sending:
-            Image(systemName: "icloud.and.arrow.up").font(.system(size: 28, weight: .light))
         case .done:
             Image(systemName: "checkmark").font(.system(size: 36, weight: .medium))
                 .foregroundStyle(Color(red: 0.81, green: 0.98, blue: 0.91))
@@ -298,7 +272,7 @@ struct PillView: View {
                           Color(red: 0.36, green: 0.18, blue: 0.59).opacity(0.89)]
         case .done: [Color(red: 0.24, green: 0.36, blue: 0.39).opacity(0.89),
                      Color(red: 0.13, green: 0.20, blue: 0.24).opacity(0.89)]
-        case .processing, .sending: [Color(red: 0.40, green: 0.38, blue: 0.68).opacity(0.88),
+        case .processing: [Color(red: 0.40, green: 0.38, blue: 0.68).opacity(0.88),
                                      Color(red: 0.22, green: 0.17, blue: 0.34).opacity(0.88)]
         default: [Color(red: 0.25, green: 0.21, blue: 0.36).opacity(0.9),
                   Color(red: 0.14, green: 0.10, blue: 0.24).opacity(0.88)]
@@ -319,7 +293,6 @@ struct PillView: View {
         case .ready: "Готов к диктовке"
         case .recording: "Идёт запись"
         case .processing: "Распознаём речь"
-        case .sending: "Обработка текста в облаке"
         case .done: "Диктовка готова"
         case .error:
             if case .error(let message) = state.phase { message } else { "Ошибка" }

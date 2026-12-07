@@ -43,10 +43,6 @@ final class Vocabulary: ObservableObject {
         }
     }
 
-    var configuredTerms: [String] {
-        terms.filter { $0.learnedFromContext != true }.map(\.canonical)
-    }
-
     @Published var terms: [VocabularyTerm] = [] {
         didSet { save() }
     }
@@ -165,12 +161,6 @@ final class Vocabulary: ObservableObject {
         defaults.set(data, forKey: observationsKey)
     }
 
-    // Whisper initial prompt — comma-separated list of canonical forms.
-    // whisper.cpp uses this as decoder context so it leans toward these spellings.
-    func whisperPrompt() -> String {
-        configuredTerms.joined(separator: ", ")
-    }
-
     // Post-processing: replace any alias occurrence with the canonical form.
     // Case-insensitive, whole-word match. Longest alias first so "Charge 5 Pro"
     // wins over "Charge 5" when both could match.
@@ -186,23 +176,17 @@ final class Vocabulary: ObservableObject {
         return out
     }
 
-    // Record a candidate discovered by the polisher.
-    // If the canonical already exists in `terms` — merge the raw form into its aliases.
-    // Otherwise increment an existing candidate's counter (or create a new one).
+    // Local suggestions and history edits wait for explicit approval.
     func recordCandidate(canonical: String, raw: String) {
         let c = canonical.trimmingCharacters(in: .whitespacesAndNewlines)
         let r = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !c.isEmpty else { return }
-
-        // Already a known term — auto-merge raw as alias.
-        if let idx = terms.firstIndex(where: { $0.learnedFromContext != true && $0.canonical.lowercased() == c.lowercased() }) {
-            if !r.isEmpty,
-               r.lowercased() != c.lowercased(),
-               !terms[idx].aliases.contains(where: { $0.lowercased() == r.lowercased() }) {
-                terms[idx].aliases.append(r)
-            }
-            return
-        }
+        let rawKey = CmuxContext.Correction.key(r)
+        guard !c.isEmpty, !r.isEmpty, rawKey != CmuxContext.Correction.key(c),
+              !terms.contains(where: { term in
+                  (term.aliases + (term.contextAliases ?? [])).contains {
+                      CmuxContext.Correction.key($0) == rawKey
+                  }
+              }) else { return }
 
         // Update existing candidate.
         if let idx = candidates.firstIndex(where: { $0.canonical.lowercased() == c.lowercased() }) {
@@ -228,13 +212,20 @@ final class Vocabulary: ObservableObject {
     }
 
     func promote(_ candidate: VocabularyCandidate) {
-        add(canonical: candidate.canonical, aliases: candidate.rawForms)
-        candidates.removeAll { $0.id == candidate.id }
+        promoteEdited(candidate, canonical: candidate.canonical, aliases: candidate.rawForms)
     }
 
-    /// Promote с правкой — оператор поменял canonical и/или список алиасов перед добавлением.
     func promoteEdited(_ candidate: VocabularyCandidate, canonical: String, aliases: [String]) {
-        add(canonical: canonical, aliases: aliases)
+        let name = canonical.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        if let index = terms.firstIndex(where: { $0.canonical.caseInsensitiveCompare(name) == .orderedSame }) {
+            var existing = Set((terms[index].aliases + (terms[index].contextAliases ?? [])).map(CmuxContext.Correction.key))
+            let additions = aliases.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && existing.insert(CmuxContext.Correction.key($0)).inserted }
+            terms[index].aliases.append(contentsOf: additions)
+        } else {
+            add(canonical: name, aliases: aliases)
+        }
         candidates.removeAll { $0.id == candidate.id }
     }
 

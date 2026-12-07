@@ -13,7 +13,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.applicationIconImage = PlanetTheme.icon ?? makeIcon()
         _ = AppState.shared
         _ = Pill.shared
-        _ = ModelManager.shared
 
         installStatusItem()
 
@@ -21,51 +20,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             .receive(on: RunLoop.main)
             .sink { [weak self] rec in self?.updateStatusIcon(recording: rec) }
 
-        // Первый запуск или модель удалена — показать онбординг.
-        // Иначе сразу открыть главное окно, чтобы оператор видел настройки,
-        // выбор модели, словарь и т.д. (раньше окно открывалось только по клику
-        // на иконку в меню-баре — казалось, что «всё пропало»).
-        if ModelManager.shared.needsOnboarding() {
-            showOnboarding()
-        } else {
-            // На следующем тике runloop, когда приложение уже активно — иначе окно
-            // создаётся, но не выводится на экран (onscreen=false).
-            DispatchQueue.main.async { [weak self] in
-                NSApp.activate(ignoringOtherApps: true)
-                self?.showWindow()
-            }
-        }
-    }
-
-    private var onboardingWindow: NSWindow?
-
-    func showOnboarding() {
-        if let w = onboardingWindow {
-            w.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            return
-        }
-        let ctrl = NSHostingController(rootView: OnboardingView { [weak self] in
-            self?.onboardingWindow?.close()
-            self?.onboardingWindow = nil
-        }
-        .preferredColorScheme(.dark)
-        .tint(PlanetTheme.accent))
-        ctrl.view.frame = NSRect(x: 0, y: 0, width: 520, height: 460)
-        let w = NSPanel(
-            contentRect: ctrl.view.frame,
-            styleMask: [.titled, .closable],
-            backing: .buffered,
-            defer: false
-        )
-        w.title = "VoiceTuT — настройка модели"
-        w.appearance = NSAppearance(named: .darkAqua)
-        w.contentViewController = ctrl
-        w.isReleasedWhenClosed = false
-        w.center()
-        w.makeKeyAndOrderFront(nil)
-        onboardingWindow = w
-        NSApp.activate(ignoringOtherApps: true)
+        DispatchQueue.main.async { [weak self] in self?.showWindow() }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { false }

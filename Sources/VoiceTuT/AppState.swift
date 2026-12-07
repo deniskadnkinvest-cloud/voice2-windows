@@ -53,12 +53,9 @@ final class AppState: ObservableObject {
     private var generation = 0
 
 
-    // Captured at recording-start: Shift held = skip LLM polish for this dictation.
-    private var shiftHeldAtStart = false
-
     private init() {
         // One-time миграция с com.voice2.local → com.voicetut.local после ренейминга.
-        // Должна сработать ДО loadHistory() / Vocabulary.shared / Polisher.loadSettings(),
+        // Должна сработать ДО loadHistory() / Vocabulary.shared,
         // иначе все они увидят пустые значения и перезапишут пустотой.
         Self.migrateLegacyUserDefaults()
 
@@ -108,18 +105,7 @@ final class AppState: ObservableObject {
             }
         }
 
-        // Mirror NetworkMonitor → Pill.offline so the cloud icon reflects connectivity.
-        let net = NetworkMonitor.shared
-        Pill.shared.setOffline(!net.isOnline)
-        netObserver = net.objectWillChange.sink { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard self != nil else { return }
-                Pill.shared.setOffline(!NetworkMonitor.shared.isOnline)
-            }
-        }
     }
-
-    private var netObserver: AnyCancellable?
 
     // MARK: - Recording
 
@@ -148,16 +134,12 @@ final class AppState: ObservableObject {
 
         generation += 1
 
-        // Snapshot Shift state at start — Shift held = user wants this dictation
-        // to stay 100% local (no OpenAI round-trip).
-        shiftHeldAtStart = NSEvent.modifierFlags.contains(.shift)
-        let polishOn = Polisher.loadSettings().enabled
-        let willSkip = shiftHeldAtStart || !NetworkMonitor.shared.isOnline || !polishOn
-        Pill.shared.setWillSkipPolish(willSkip)
-        if shiftHeldAtStart { log("⇧ Shift зажат — полировка пропущена для этой диктовки") }
-
-        let useTinyASR = ModelManager.shared.recognitionEngine == .tinyASR
-        guard recorder.start(device: { self.resolveInputDevice() }, useTinyASR: useTinyASR) else {
+        guard StreamingRecognition.isInstalled else {
+            Pill.shared.showError("Файлы TinyASR отсутствуют")
+            log("Файлы TinyASR отсутствуют. Переустанови VoiceTuT из образа приложения.")
+            return
+        }
+        guard recorder.start(device: { self.resolveInputDevice() }) else {
             Pill.shared.showError("Ошибка аудио")
             log("❌ Не удалось запустить запись")
             return
@@ -193,8 +175,7 @@ final class AppState: ObservableObject {
         timer = t
     }
 
-    // Minimum peak level (dB) to send to Whisper.
-    // Below this threshold the recording is treated as silence — prevents hallucinations.
+    // Treat low-level recordings as silence to avoid spurious transcriptions.
     private let silenceThreshold: Float = -35
 
     func stopRecording() {
@@ -220,12 +201,6 @@ final class AppState: ObservableObject {
 
         let gen = self.generation  // captured — identifies this specific recording
 
-        // Snapshot vocabulary + polisher settings on the main actor before detaching.
-        let whisperPrompt = Vocabulary.shared.whisperPrompt()
-        let canonicalTerms = Vocabulary.shared.configuredTerms
-        let polishSettings = Polisher.loadSettings()
-        let skipPolish = shiftHeldAtStart || !NetworkMonitor.shared.isOnline
-
         inFlightCount = 1
         Pill.shared.setQueueCount(inFlightCount)
         processingRecording = recording
@@ -235,120 +210,40 @@ final class AppState: ObservableObject {
             defer {
                 Task { @MainActor in self.processingDidEnd() }
             }
-            let raw: String?
-            if await recording.waitUntilFinalized() {
-                guard !Task.isCancelled else { return }
-                let peak = recording.peak
-                if peak > -150 && peak < self.silenceThreshold {
-                    recording.cancelRecognition()
-                    try? FileManager.default.removeItem(at: recording.url)
-                    raw = nil
-                } else if !FileManager.default.fileExists(atPath: recording.url.path) {
-                    recording.cancelRecognition()
-                    raw = nil
-                } else if let streamed = await recording.recognition?.finish() {
-                    await MainActor.run {
-                        self.log("Распознавание завершено · TinyASR")
-                        self.diagnostics.notice("TinyASR completed")
-                    }
-                    raw = streamed
-                } else {
-                    guard !Task.isCancelled else { return }
-                    await MainActor.run { self.diagnostics.notice("Whisper started") }
-                    raw = await Whisper.run(wav: recording.url, initialPrompt: whisperPrompt)
-                    if raw != nil {
-                        await MainActor.run {
-                            self.log("Распознавание завершено · Whisper")
-                            self.diagnostics.notice("Whisper completed")
-                        }
-                    }
-                }
-            } else {
+            guard await recording.waitUntilFinalized() else {
                 recording.cancelRecognition()
                 await MainActor.run {
                     self.log("Аудиозапись не закрылась вовремя · файл оставлен в папке восстановления")
                     self.diagnostics.error("Audio finalization timed out")
-                }
-                raw = nil
-            }
-            guard !Task.isCancelled else { return }
-
-            // 2. Алиасы словаря — детерминированно и быстро. Это «быстрый» текст,
-            //    который можно вставить немедленно, не дожидаясь облака.
-            let baseText: String?
-            if let raw {
-                baseText = await MainActor.run { Vocabulary.shared.applyAliases(to: raw) }
-            } else {
-                baseText = nil
-            }
-            guard let baseText, !baseText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                await MainActor.run {
-                    self.log("⚠️ Пустой результат (тишина или ошибка распознавания)")
-                    Pill.shared.hide()
+                    Pill.shared.showError("Аудиозапись не закрылась вовремя")
                 }
                 return
             }
-
-            // Window context is applied locally at insertion, after any cloud processing.
-            let reason = self.polishDecisionReason(text: baseText, settings: polishSettings, skip: skipPolish)
-            await MainActor.run { self.log(reason.0) }
-
-            guard reason.1 else {
-                // Без полировки — вставляем быстрый текст сразу.
-                if await self.finishJob(text: baseText, recognized: raw ?? baseText, gen: gen, candidates: []) != nil {
-                    try? FileManager.default.removeItem(at: recording.url)
-                }
-                return
-            }
-
-            // 4. Полировка идёт в фоне и НЕ блокирует вставку дольше дедлайна:
-            //    • облако ответило быстро → вставляем уже отполированный текст;
-            //    • сеть тормозит → вставляем быстрый текст, а полировка дотянется
-            //      в фоне и лишь обновит запись истории.
-            //    Это убирает зависания на 20–30 c, когда api.openai.com недоступен.
-            await MainActor.run { Pill.shared.setCloudInFlight(true) }
-            let polishTask = Task.detached(priority: .userInitiated) {
-                await Polisher.polish(text: baseText, terms: canonicalTerms, settings: polishSettings)
-            }
-
-            let polished = await withTaskCancellationHandler {
-                await self.awaitWithinDeadline(polishTask, seconds: self.polishInjectDeadline)
-            } onCancel: {
-                polishTask.cancel()
-            }
             guard !Task.isCancelled else { return }
-            if let result = polished {
-                // Облако успело — вставляем отполированный текст.
-                await MainActor.run { Pill.shared.setCloudInFlight(false) }
-                if await self.finishJob(text: result.text, recognized: raw ?? baseText, gen: gen, candidates: result.candidates) != nil {
-                    try? FileManager.default.removeItem(at: recording.url)
-                }
-            } else {
-                // Дедлайн вышел — вставляем быстрый текст немедленно.
-                let finished = await self.finishJob(text: baseText, recognized: raw ?? baseText, gen: gen, candidates: [])
-                guard let finished else {
-                    polishTask.cancel()
-                    return
-                }
+            let peak = recording.peak
+            if peak > -150 && peak < self.silenceThreshold {
+                recording.cancelRecognition()
                 try? FileManager.default.removeItem(at: recording.url)
+                await MainActor.run { Pill.shared.hide() }
+                return
+            }
+            guard let raw = await recording.transcribe(),
+                  !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
-                    Pill.shared.setCloudInFlight(false)
-                    self.log("⚡️ Облако тормозит — вставил быстрый текст, полировка догрузится в историю")
+                    self.log("TinyASR не вернул текст · аудио оставлено в папке восстановления")
+                    self.diagnostics.error("TinyASR returned no transcription")
+                    Pill.shared.showError("TinyASR не вернул текст")
                 }
-                // Фоном: дождаться полировки и обновить запись истории.
-                Task.detached {
-                    let result = await polishTask.value
-                    await MainActor.run {
-                        for c in result.candidates {
-                            Vocabulary.shared.recordCandidate(canonical: c.canonical, raw: c.raw)
-                        }
-                        let polished = CmuxContext.apply(finished.terms, to: result.text, learned: Vocabulary.shared.contextAliases)
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !polished.isEmpty, polished != finished.text else { return }
-                        self.updateHistoryText(id: finished.id, to: polished)
-                        self.log("✨ Полировка догрузилась — история обновлена")
-                    }
-                }
+                return
+            }
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                self.log("Распознавание завершено · TinyASR")
+                self.diagnostics.notice("TinyASR completed")
+            }
+            if await self.finishJob(recognized: raw, gen: gen) {
+                try? FileManager.default.removeItem(at: recording.url)
             }
         }
     }
@@ -363,7 +258,6 @@ final class AppState: ObservableObject {
     }
 
     private func processingDidEnd() {
-        Pill.shared.setCloudInFlight(false)
         inFlightCount = 0
         Pill.shared.setQueueCount(0)
         processingTask = nil
@@ -375,22 +269,11 @@ final class AppState: ObservableObject {
         diagnostics.notice("Processing ended")
     }
 
-    // Дедлайн вставки: сколько максимум ждать облачную полировку, прежде чем
-    // вставить быстрый (whisper+словарь) текст. Облако обычно отвечает <2 c;
-    // если нет — пользователя не держим.
-    private let polishInjectDeadline: Double = 2.0
-
-    /// Ждёт результат задачи не дольше `seconds`. Вернёт результат, если успел,
-    /// иначе nil. ВАЖНО: переданная задача НЕ отменяется и НЕ дожидается —
-    /// при таймауте она продолжает работу в фоне (полировка дотянется и обновит
-    /// историю). Гонщики — неструктурированные Task, поэтому функция возвращается
-    /// сразу, как только сработал первый (а не дожидается обоих, как у TaskGroup).
     nonisolated private func awaitWithinDeadline<Result: Sendable>(
         _ task: Task<Result, Never>, seconds: Double
     ) async -> Result? {
         let gate = ResumeOnce()
         return await withCheckedContinuation { (cont: CheckedContinuation<Result?, Never>) in
-            // Наблюдатель: дождаться полировки.
             Task {
                 let r = await task.value
                 if await gate.claim() { cont.resume(returning: r) }
@@ -403,14 +286,7 @@ final class AppState: ObservableObject {
         }
     }
 
-    private struct FinishedDictation {
-        let id: UUID
-        let text: String
-        let terms: [String]
-    }
-
-    @MainActor @discardableResult
-    private func finishJob(text: String, recognized: String, gen: Int, candidates: [Polisher.Candidate]) async -> FinishedDictation? {
+    private func finishJob(recognized: String, gen: Int) async -> Bool {
         let context: WindowContext.Capture?
         if let contextTask {
             context = await awaitWithinDeadline(contextTask, seconds: 1.2) ?? nil
@@ -418,7 +294,7 @@ final class AppState: ObservableObject {
         } else {
             context = nil
         }
-        guard !Task.isCancelled else { return nil }
+        guard !Task.isCancelled else { return false }
         let terms = context?.terms ?? []
         if let context {
             let source = context.lineCount.map { "cmux · \($0) строк · " }
@@ -432,11 +308,7 @@ final class AppState: ObservableObject {
 
         let isLatest = generation == gen
 
-        if !candidates.isEmpty {
-            for c in candidates { Vocabulary.shared.recordCandidate(canonical: c.canonical, raw: c.raw) }
-            self.log("📚 \(candidates.count) кандидат(ов) в словарь")
-        }
-
+        let text = Vocabulary.shared.applyAliases(to: recognized)
         let savedAliases = Vocabulary.shared.contextAliases
         let result = CmuxContext.resolve(terms, in: text, learned: savedAliases)
         let adjusted = result.text
@@ -448,7 +320,7 @@ final class AppState: ObservableObject {
         guard !clean.isEmpty else {
             self.log("⚠️ Пустой результат")
             if isLatest { Pill.shared.hide() }
-            return nil
+            return false
         }
 
         UsageTracker.shared.addWords(from: clean)
@@ -465,17 +337,21 @@ final class AppState: ObservableObject {
             // в чужой контекст. Транскрипт уже в истории, можно скопировать кликом.
             self.log("💾 Фоновая запись готова, добавлена в историю (новая запись активна — не вставляем)")
         }
-        guard !Task.isCancelled else { return nil }
+        guard !Task.isCancelled else { return false }
         if entryID != nil, !terms.isEmpty, context?.usesVisualText != true {
-            let observations = recognized == text ? result.observations
-                : CmuxContext.resolve(terms, in: recognized, learned: savedAliases).observations
-            let learned = Vocabulary.shared.observeContext(observations)
+            let evidence = recognized == text ? result : CmuxContext.resolve(terms, in: recognized, learned: savedAliases)
+            let learned = Vocabulary.shared.observeContext(evidence.observations)
+            if UserDefaults.standard.object(forKey: Vocabulary.contextLearningKey) as? Bool != false {
+                for suggestion in evidence.suggestions {
+                    Vocabulary.shared.recordCandidate(canonical: suggestion.canonical, raw: suggestion.raw)
+                }
+            }
             if learned > 0 {
                 log("Словарь пополнен по контексту · \(learned)")
                 diagnostics.notice("Learned \(learned, privacy: .public) vocabulary aliases")
             }
         }
-        return entryID.map { FinishedDictation(id: $0, text: clean, terms: terms) }
+        return entryID != nil
     }
 
     // Выбор устройства ввода по настройке `v2.audio.device`:
@@ -510,30 +386,6 @@ final class AppState: ObservableObject {
         default:
             return resolve(AudioDevices.device(forUID: choice), label: AudioDevices.device(forUID: choice)?.name ?? "выбранное")
         }
-    }
-
-    // Returns (log-string, willActuallyPolish). Used to print an explicit
-    // diagnostic line for every dictation so the user knows whether anything
-    // went to OpenAI and, if not, exactly why.
-    nonisolated private func polishDecisionReason(
-        text: String,
-        settings: Polisher.Settings,
-        skip: Bool
-    ) -> (String, Bool) {
-        let len = text.trimmingCharacters(in: .whitespacesAndNewlines).count
-        if !settings.enabled {
-            return ("☁️/  Полировка пропущена: тумблер выключен в настройках", false)
-        }
-        if settings.apiKey.isEmpty {
-            return ("☁️/  Полировка пропущена: не вбит OpenAI API key", false)
-        }
-        if skip {
-            return ("☁️/  Полировка пропущена: Shift был зажат или нет интернета", false)
-        }
-        if len < settings.minLength {
-            return ("☁️/  Полировка пропущена: текст \(len) симв. < порога \(settings.minLength)", false)
-        }
-        return ("✨ Полировка → OpenAI \(settings.model) (текст \(len) симв.)", true)
     }
 
     private func injectText(_ text: String, gen: Int) async {
@@ -653,16 +505,6 @@ final class AppState: ObservableObject {
         return entry.id
     }
 
-    /// Фоновая полировка догрузилась — обновляем уже добавленную запись истории.
-    /// Буфер обмена НЕ трогаем (пользователь мог скопировать что-то своё); хочет
-    /// отполированный вариант — кликнет по записи в истории.
-    func updateHistoryText(id: UUID, to newText: String) {
-        let clean = newText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty, let idx = history.firstIndex(where: { $0.id == id }) else { return }
-        history[idx] = HistoryEntry(id: id, text: clean, timestamp: history[idx].timestamp)
-        saveHistory()
-    }
-
     func clearHistory() {
         history.removeAll()
         saveHistory()
@@ -715,7 +557,7 @@ final class AppState: ObservableObject {
         // Берём только ключи нашего префикса — не таскаем чужой шум типа NSWindow геометрии.
         let all = legacy.dictionaryRepresentation()
         var copied = 0
-        for (key, value) in all where key.hasPrefix("v2.") {
+        for (key, value) in all where key.hasPrefix("v2.") && !key.hasPrefix("v2.polish.") {
             // Не перезаписываем уже существующие значения (на случай если оператор
             // успел что-то ввести в новом домене).
             if std.object(forKey: key) == nil {
@@ -728,8 +570,7 @@ final class AppState: ObservableObject {
     }
 }
 
-/// Гарантирует, что continuation сработает ровно один раз в гонке двух задач
-/// (полировка vs дедлайн). Первый, кто вызвал claim(), получает true.
+/// Allows either the background result or its deadline to resolve the continuation.
 actor ResumeOnce {
     private var done = false
     func claim() -> Bool {

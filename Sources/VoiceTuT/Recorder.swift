@@ -1,17 +1,24 @@
 import AVFoundation
 import CoreAudio
 
-// The engine supplies live audio when streaming is available or a specific microphone is selected.
+// Stream live audio to TinyASR and keep a recoverable recording until transcription succeeds.
 final class Recorder {
     struct Recording {
         let url: URL
         fileprivate let session: Session
-        var recognition: StreamingRecognition? { session.stream }
         fileprivate let finalized: DispatchGroup
         fileprivate let meter: PeakMeter
 
         var peak: Float { meter.peak }
         func cancelRecognition() { session.cancel() }
+
+        func transcribe() async -> String? {
+            if let streaming = session.stream { return await streaming.finish() }
+            guard !Task.isCancelled, FileManager.default.isReadableFile(atPath: url.path),
+                  let worker = StreamingRecognition.startIfInstalled() else { return nil }
+            session.setWorker(worker)
+            return await worker.finish(recording: url)
+        }
 
         func waitUntilFinalized() async -> Bool {
             let group = finalized
@@ -84,7 +91,7 @@ final class Recorder {
     private var meter = PeakMeter()
 
     /// A nil device uses the system microphone.
-    func start(device: @escaping @Sendable () -> (AudioDeviceID?, String), useTinyASR: Bool) -> Bool {
+    func start(device: @escaping @Sendable () -> (AudioDeviceID?, String)) -> Bool {
         guard !isFinalizing else { return false }
         let directory = Self.recoveryDirectory
         do {
@@ -103,7 +110,7 @@ final class Recorder {
         audioQueue.async { [self] in
             let (deviceID, label) = device()
             print("[Recorder] Input: \(label)")
-            let streaming = useTinyASR ? StreamingRecognition.startIfInstalled() : nil
+            let streaming = StreamingRecognition.startIfInstalled()
             session.setWorker(streaming)
             if (deviceID != nil || streaming != nil),
                startEngine(url: url, deviceID: deviceID, recognition: streaming, meter: meter) {

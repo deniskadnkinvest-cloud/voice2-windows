@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* A separate TinyASR worker. Input: mono 16 kHz float32 PCM, little-endian.
  * Output: one JSON event array per line. The app consumes committed words.
  */

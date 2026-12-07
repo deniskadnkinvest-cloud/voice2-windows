@@ -1,3 +1,4 @@
+import AVFoundation
 import Darwin
 import Foundation
 
@@ -14,29 +15,45 @@ final class StreamingRecognition: @unchecked Sendable {
     private var inputClosed = false
     private var result: Task<String?, Never>?
 
-    private static var directory: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/VoiceTuT/tinyasr", isDirectory: true)
+    private struct Runtime {
+        let executable: URL
+        let models: URL
+
+        var modelArguments: [String] {
+            ["en-ru-uk.tzf", "silero_vad.onnx"].map { models.appendingPathComponent($0).path }
+        }
+
+        var isAvailable: Bool {
+            FileManager.default.isExecutableFile(atPath: executable.path)
+                && modelArguments.allSatisfy { FileManager.default.isReadableFile(atPath: $0) }
+        }
     }
 
-    static var isInstalled: Bool {
-        let directory = directory
-        let files = FileManager.default
-        return files.isExecutableFile(atPath: directory.appendingPathComponent("tinyasr-stream").path)
-            && files.isReadableFile(atPath: directory.appendingPathComponent("en-ru-uk.tzf").path)
-            && files.isReadableFile(atPath: directory.appendingPathComponent("silero_vad.onnx").path)
+    private static var installedRuntime: Runtime? {
+        if let resources = Bundle.main.resourceURL {
+            let bundled = Runtime(
+                executable: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/tinyasr-stream"),
+                models: resources.appendingPathComponent("tinyasr", isDirectory: true)
+            )
+            if bundled.isAvailable { return bundled }
+        }
+        let directory = URL.applicationSupportDirectory.appendingPathComponent("VoiceTuT/tinyasr", isDirectory: true)
+        let legacy = Runtime(executable: directory.appendingPathComponent("tinyasr-stream"), models: directory)
+        return legacy.isAvailable ? legacy : nil
     }
+
+    static var isInstalled: Bool { installedRuntime != nil }
 
     static func startIfInstalled() -> StreamingRecognition? {
-        guard isInstalled else { return nil }
-        return StreamingRecognition(directory: directory)
+        guard let runtime = installedRuntime else { return nil }
+        return StreamingRecognition(runtime: runtime)
     }
 
-    private init?(directory: URL) {
+    private init?(runtime: Runtime) {
         guard fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else { return nil }
 
-        process.executableURL = directory.appendingPathComponent("tinyasr-stream")
-        process.arguments = ["en-ru-uk.tzf", "silero_vad.onnx"].map { directory.appendingPathComponent($0).path }
+        process.executableURL = runtime.executable
+        process.arguments = runtime.modelArguments
         process.standardInput = input
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
@@ -95,14 +112,42 @@ final class StreamingRecognition: @unchecked Sendable {
         inputQueue.async { self.closeInput() }
     }
 
-    func finish() async -> String? {
+    func finish(recording: URL? = nil) async -> String? {
         inputLock.withLock { acceptingInput = false }
-        inputQueue.async { self.closeInput() }
+        inputQueue.async {
+            defer { self.closeInput() }
+            if let recording, !self.inputClosed {
+                self.feedRecording(recording)
+            }
+        }
         let timeout = DispatchWorkItem { [weak self] in self?.stopWorker() }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 3, execute: timeout)
+        DispatchQueue.global().asyncAfter(deadline: .now() + (recording == nil ? 3 : 90), execute: timeout)
         let text = await result?.value
         timeout.cancel()
         return inputLock.withLock { failed ? nil : text }
+    }
+
+    // Used if the audio engine could not stream, but the system recorder did
+    // save a WAV. Write on the same queue so the pipe provides backpressure.
+    private func feedRecording(_ url: URL) {
+        do {
+            let file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
+            let format = file.processingFormat
+            guard format.sampleRate == 16_000, format.channelCount == 1,
+                  let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096) else {
+                inputLock.withLock { failed = true }
+                return
+            }
+            while process.isRunning, file.framePosition < file.length {
+                try file.read(into: buffer)
+                guard buffer.frameLength > 0, let samples = buffer.floatChannelData?[0] else { break }
+                let bytes = Data(bytes: samples, count: Int(buffer.frameLength) * MemoryLayout<Float>.size)
+                try input.fileHandleForWriting.write(contentsOf: bytes)
+            }
+        } catch {
+            inputLock.withLock { failed = true }
+            stopWorker()
+        }
     }
 
     private func closeInput() {

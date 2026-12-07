@@ -209,8 +209,8 @@ enum CmuxContext {
     }
 
     static func resolve(_ terms: [String], in transcript: String, learned: [Correction] = [])
-        -> (text: String, observations: Set<Correction>) {
-        guard !terms.isEmpty || !learned.isEmpty else { return (transcript, []) }
+        -> (text: String, observations: Set<Correction>, suggestions: Set<Correction>) {
+        guard !terms.isEmpty || !learned.isEmpty else { return (transcript, [], []) }
         var text = transcript
         if terms.contains(where: { $0.lowercased() == "cmux" }) {
             text = insertInTerminal.stringByReplacingMatches(
@@ -255,6 +255,7 @@ enum CmuxContext {
         }
         let learnedByRaw = Dictionary(grouping: learned) { Correction.key($0.raw) }
         var observations = Set<Correction>()
+        var suggestions = Set<Correction>()
         let matches = word.matches(in: text, range: NSRange(text.startIndex..., in: text))
         let isRussianDictation = hasCyrillic(text)
         let dictationKey = Correction.key(text.trimmingCharacters(in: .whitespacesAndNewlines
@@ -334,13 +335,15 @@ enum CmuxContext {
                 if !contextual.isEmpty, !nearbyMatch, remembered.isEmpty, isDistinctiveName(canonical), !contextOnly,
                    !canonical.contains(","), rawKey != Correction.key(canonical), rawKey.count >= 5 {
                     observations.insert(Correction(raw: rawKey, canonical: canonical))
+                } else if nearbyMatch, remembered.isEmpty, !contextOnly {
+                    suggestions.insert(Correction(raw: rawKey, canonical: canonical))
                 }
                 count = index - start + 1
                 break
             }
             index -= count
         }
-        return (result as String, observations)
+        return (result as String, observations, suggestions)
     }
 
     private static func isDistinctiveName(_ canonical: String) -> Bool {

@@ -4,7 +4,7 @@ import Foundation
 enum CmuxContext {
     static let bundleIdentifier = "com.cmuxterm.app"
     static let lineLimit = 120
-    private static let termLimit = 64
+    private static let termLimit = 512
     private static let executable = URL(fileURLWithPath: "/Applications/cmux.app/Contents/Resources/bin/cmux")
     private static let candidate = try! NSRegularExpression(pattern: #"(?<![\p{L}\p{N}_./@-])[A-Za-z][A-Za-z0-9]{2,31}(?![\p{L}\p{N}_/@-])"#)
     private static let titlePhrase = try! NSRegularExpression(
@@ -14,6 +14,8 @@ enum CmuxContext {
         "api": ("API", ["апи", "эй пи ай"]),
         "cmux": ("cmux", ["смюкс", "кмюкс", "смакс", "симукс"]),
         "github": ("GitHub", ["гитхаб", "гит хаб"]),
+        "openrouter": ("OpenRouter", ["опен роутер", "оупен роутер", "опен рутер"]),
+        "speakingclub": ("Speaking Club", ["спикинг клаб", "спикинг клуб"]),
         "miniapp": ("Mini App", ["миниап", "миниапп", "мини апп"]),
         "qurylys": ("Qurylys", ["курылыс", "курылис", "құрылыс"]),
         "tribute": ("Tribute", ["трибют", "трибьют", "трибут"]),
@@ -30,29 +32,51 @@ enum CmuxContext {
     )
     private static let word = try! NSRegularExpression(pattern: #"[\p{L}\p{M}\p{N}]+"#)
 
+    struct Target: Decodable, Equatable, Sendable {
+        let windowRef: String
+        let workspaceRef: String
+        let surfaceRef: String
+        let surfaceType: String
+    }
+
     struct Capture: Sendable {
+        let target: Target
         let lineCount: Int
         let terms: [String]
     }
 
+    private struct Identity: Decodable {
+        let focused: Target?
+    }
+
     private struct Screen: Decodable {
+        let windowRef: String
+        let workspaceRef: String
+        let surfaceRef: String
         let text: String
     }
 
-    static func capture() async -> Capture? {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                continuation.resume(returning: readActiveTerminal())
-            }
-        }
+    static func focusedTerminal() -> Target? {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        guard let data = run(["--json", "identify", "--no-caller"]),
+              let target = try? decoder.decode(Identity.self, from: data).focused,
+              target.surfaceType == "terminal" else { return nil }
+        return target
     }
 
-    private static func readActiveTerminal() -> Capture? {
-        guard let data = run(["--json", "read-screen", "--lines", String(lineLimit)]),
-              let screen = try? JSONDecoder().decode(Screen.self, from: data)
-        else { return nil }
+    static func capture() -> Capture? {
+        guard let target = focusedTerminal() else { return nil }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        guard let data = run(["--json", "read-screen", "--window", target.windowRef,
+                              "--workspace", target.workspaceRef, "--surface", target.surfaceRef,
+                              "--scrollback", "--lines", String(lineLimit)]),
+              let screen = try? decoder.decode(Screen.self, from: data),
+              screen.windowRef == target.windowRef, screen.workspaceRef == target.workspaceRef,
+              screen.surfaceRef == target.surfaceRef else { return nil }
         let lines = recentLines(in: screen.text)
-        return Capture(lineCount: lines.count, terms: terms(in: lines))
+        return Capture(target: target, lineCount: lines.count, terms: terms(in: lines))
     }
 
     private static func run(_ arguments: [String]) -> Data? {
@@ -88,7 +112,7 @@ enum CmuxContext {
             guard ready > 0, stream.revents & Int16(POLLIN | POLLHUP) != 0 else { return nil }
             let count = buffer.withUnsafeMutableBytes { Darwin.read(stream.fd, $0.baseAddress, $0.count) }
             if count < 0 && errno == EINTR { continue }
-            guard count >= 0, data.count + count <= 64 * 1024 else { return nil }
+            guard count >= 0, data.count + count <= 512 * 1024 else { return nil }
 
             if count == 0 {
                 while process.isRunning && DispatchTime.now() < deadline {
@@ -192,9 +216,9 @@ enum CmuxContext {
                 let key = sound(spoken)
                 guard let choices = spellings[key], choices.count == 1,
                       let canonical = choices.first else { continue }
-                let isLatinName = isRussianDictation && start < index
+                let isLatinName = isRussianDictation
                     && ((canonical.filter(\.isUppercase).count > 1 && compact(spoken) == compact(canonical))
-                        || latinAliases.contains(key))
+                        || (start < index && latinAliases.contains(key)))
                 guard hasCyrillic(spoken) || isLatinName else { continue }
                 result.replaceCharacters(in: span, with: canonical)
                 count = index - start + 1

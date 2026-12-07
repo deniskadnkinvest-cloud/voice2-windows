@@ -5,11 +5,13 @@ import CoreAudio
 final class Recorder {
     struct Recording {
         let url: URL
-        let recognition: StreamingRecognition?
+        fileprivate let session: Session
+        var recognition: StreamingRecognition? { session.stream }
         fileprivate let finalized: DispatchGroup
         fileprivate let meter: PeakMeter
 
         var peak: Float { meter.peak }
+        func cancelRecognition() { session.cancel() }
 
         func waitUntilFinalized() async -> Bool {
             let group = finalized
@@ -21,15 +23,40 @@ final class Recorder {
             }
         }
 
-        func discardWhenFinalized() {
-            finalized.notify(queue: .global()) {
-                try? FileManager.default.removeItem(at: url)
+    }
+
+    static var recoveryDirectory: URL {
+        URL.applicationSupportDirectory.appendingPathComponent("VoiceTuT/Recovery", isDirectory: true)
+    }
+
+    private var previousFinalization: DispatchGroup?
+    var isFinalizing: Bool { previousFinalization?.wait(timeout: .now()) == .timedOut }
+
+    private(set) var currentURL: URL?
+    fileprivate final class Session: @unchecked Sendable {
+        private let lock = NSLock()
+        private var worker: StreamingRecognition?
+        private var cancelled = false
+        var stream: StreamingRecognition? { lock.withLock { worker } }
+
+        func setWorker(_ worker: StreamingRecognition?) {
+            let shouldCancel = lock.withLock {
+                self.worker = worker
+                return cancelled
             }
+            if shouldCancel { worker?.cancel() }
+        }
+
+        func cancel() {
+            let worker = lock.withLock {
+                cancelled = true
+                return self.worker
+            }
+            worker?.cancel()
         }
     }
 
-    private(set) var currentURL: URL?
-    private var recognition: StreamingRecognition?
+    private var session = Session()
 
     // Серийная очередь для ВСЕХ операций AVAudioEngine/CoreAudio — никогда не main.
     private let audioQueue = DispatchQueue(label: "com.voicetut.audio", qos: .userInitiated)
@@ -38,11 +65,9 @@ final class Recorder {
     private var engine: AVAudioEngine?
     private var audioFile: AVAudioFile?
     private var converter: AVAudioConverter?
-    private var usingEngine = false
 
     // Fallback / default path
     private var legacyRecorder: AVAudioRecorder?
-    private var engineFallback: AVAudioRecorder?
     private var fallbackMeter: DispatchSourceTimer?
 
     fileprivate final class PeakMeter {
@@ -59,45 +84,45 @@ final class Recorder {
     private var meter = PeakMeter()
 
     /// A nil device uses the system microphone.
-    func start(deviceID: AudioDeviceID? = nil, useTinyASR: Bool) -> Bool {
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent(UUID().uuidString)
-            .appendingPathExtension("wav")
+    func start(device: @escaping @Sendable () -> (AudioDeviceID?, String), useTinyASR: Bool) -> Bool {
+        guard !isFinalizing else { return false }
+        let directory = Self.recoveryDirectory
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+        } catch {
+            return false
+        }
+        let url = directory.appendingPathComponent(UUID().uuidString).appendingPathExtension("wav")
         currentURL = url
         let meter = PeakMeter()
         self.meter = meter
+        let session = Session()
+        self.session = session
 
-        let streaming = useTinyASR ? StreamingRecognition.startIfInstalled() : nil
-        recognition = streaming
-        guard deviceID != nil || streaming != nil else {
-            // Обычный путь — синхронный, быстрый, безопасный.
-            usingEngine = false
-            legacyRecorder = startLegacy(url: url)
-            if legacyRecorder != nil { return true }
-            currentURL = nil
-            return false
-        }
-
-        // Путь с переопределением устройства — движок на фоне, main не блокируем.
-        usingEngine = true
         audioQueue.async { [self] in
-            if !startEngine(url: url, deviceID: deviceID, recognition: streaming, meter: meter) {
-                streaming?.cancel()
-                engineFallback = startLegacy(url: url)
-                if let engineFallback {
-                    let timer = DispatchSource.makeTimerSource(queue: audioQueue)
-                    timer.schedule(deadline: .now(), repeating: .milliseconds(100))
-                    timer.setEventHandler { [weak engineFallback] in
-                        guard let engineFallback else { return }
-                        engineFallback.updateMeters()
-                        meter.update(engineFallback.peakPower(forChannel: 0))
-                    }
-                    fallbackMeter = timer
-                    timer.resume()
-                }
+            let (deviceID, label) = device()
+            print("[Recorder] Input: \(label)")
+            let streaming = useTinyASR ? StreamingRecognition.startIfInstalled() : nil
+            session.setWorker(streaming)
+            if (deviceID != nil || streaming != nil),
+               startEngine(url: url, deviceID: deviceID, recognition: streaming, meter: meter) {
+                return
             }
+            streaming?.cancel()
+            session.setWorker(nil)
+            guard let recorder = startLegacy(url: url) else { return }
+            legacyRecorder = recorder
+            let timer = DispatchSource.makeTimerSource(queue: audioQueue)
+            timer.schedule(deadline: .now(), repeating: .milliseconds(100))
+            timer.setEventHandler { [weak recorder] in
+                guard let recorder else { return }
+                recorder.updateMeters()
+                meter.update(recorder.peakPower(forChannel: 0))
+            }
+            fallbackMeter = timer
+            timer.resume()
         }
-        // Оптимистично: файл будет наполнен с фоновой очереди. URL уже есть.
         return true
     }
 
@@ -223,45 +248,31 @@ final class Recorder {
 
     // MARK: - Public
 
-    func sampleLegacyPeak() {
-        guard let recorder = legacyRecorder else { return }
-        recorder.updateMeters()
-        meter.update(recorder.peakPower(forChannel: 0))
-    }
-
     func stop() -> Recording? {
         guard let url = currentURL else { return nil }
         currentURL = nil
-        let stream = recognition
-        recognition = nil
         let finalized = DispatchGroup()
+        previousFinalization = finalized
         let meter = self.meter
-
-        if usingEngine {
-            finalized.enter()
-            audioQueue.async { [self] in
-                if let engine {
-                    engine.inputNode.removeTap(onBus: 0)
-                    engine.stop()
-                }
-                engine = nil
-                converter = nil
-                audioFile = nil
-                fallbackMeter?.cancel()
-                fallbackMeter = nil
-                if let engineFallback {
-                    engineFallback.updateMeters()
-                    meter.update(engineFallback.peakPower(forChannel: 0))
-                    engineFallback.stop()
-                }
-                engineFallback = nil
-                finalized.leave()
+        finalized.enter()
+        audioQueue.async { [self] in
+            defer { finalized.leave() }
+            if let engine {
+                engine.inputNode.removeTap(onBus: 0)
+                engine.stop()
             }
-        } else {
-            sampleLegacyPeak()
-            legacyRecorder?.stop()
+            engine = nil
+            converter = nil
+            audioFile = nil
+            fallbackMeter?.cancel()
+            fallbackMeter = nil
+            if let legacyRecorder {
+                legacyRecorder.updateMeters()
+                meter.update(legacyRecorder.peakPower(forChannel: 0))
+                legacyRecorder.stop()
+            }
             legacyRecorder = nil
         }
-        return Recording(url: url, recognition: stream, finalized: finalized, meter: meter)
+        return Recording(url: url, session: session, finalized: finalized, meter: meter)
     }
 }

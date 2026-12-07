@@ -115,15 +115,37 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: "Открыть VoiceTuT", action: #selector(showWindow), keyEquivalent: "o")
             .target = self
         menu.addItem(NSMenuItem.separator())
-        let status = AppState.shared.isRecording ? "● Запись…" : "Готов"
+        let app = AppState.shared
+        let status = app.isRecording ? "● Запись…" : app.inFlightCount > 0 ? "Распознавание…" : "Готов"
         let info = NSMenuItem(title: status, action: nil, keyEquivalent: "")
         info.isEnabled = false
         menu.addItem(info)
+        if app.inFlightCount > 0 {
+            menu.addItem(withTitle: "Отменить распознавание", action: #selector(cancelRecognition), keyEquivalent: "")
+                .target = self
+        }
+        menu.addItem(withTitle: "Открыть папку восстановления", action: #selector(openRecovery), keyEquivalent: "")
+            .target = self
         menu.addItem(NSMenuItem.separator())
         menu.addItem(withTitle: "Выйти", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem?.menu = menu
         button.performClick(nil)
         statusItem?.menu = nil
+    }
+
+    @objc private func cancelRecognition() {
+        AppState.shared.cancelProcessing()
+    }
+
+    @objc private func openRecovery() {
+        let directory = Recorder.recoveryDirectory
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            NSWorkspace.shared.open(directory)
+        } catch {
+            AppState.shared.log("Не удалось открыть папку восстановления")
+        }
     }
 
     @objc func showWindow() {

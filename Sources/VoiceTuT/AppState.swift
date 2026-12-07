@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import Combine
+import OSLog
 
 struct LogEntry: Identifiable {
     let id = UUID()
@@ -23,7 +24,13 @@ final class AppState: ObservableObject {
     @Published var hotkeyOK = false
     @Published var logLines: [LogEntry] = []
     @Published var history: [HistoryEntry] = []
-    @Published var inFlightCount: Int = 0  // pending whisper/polish jobs in background
+    @Published var inFlightCount: Int = 0
+
+    private let diagnostics = Logger(subsystem: "com.voicetut.local", category: "dictation")
+    private var processingTask: Task<Void, Never>?
+    private var processingRecording: Recorder.Recording?
+    private var contextTask: Task<WindowContext.Capture?, Never>?
+    private var contextProcess: pid_t?
 
     private let historyKey = "v2.history"
     private let historyLimit = 30
@@ -41,11 +48,7 @@ final class AppState: ObservableObject {
     private var timer: Timer?
     private var seconds = 0
 
-    // Generation counter: identifies each recording session.
-    // Used to decide injection: if a newer recording has started by the time
-    // this one finishes, we don't inject (active app context shifted) — but
-    // we DO still complete processing and add to history. Previously this was
-    // used to drop stale results entirely; that lost work on accidental double-tap.
+    // Identifies the recording through the delayed paste callback.
     private var generation = 0
 
 
@@ -65,8 +68,14 @@ final class AppState: ObservableObject {
 
         hotkey.onDown = { [weak self] in
             Task { @MainActor [weak self] in
-                self?.log("🔑 onDown → startRecording()")
-                self?.startRecording()
+                guard let self else { return }
+                if self.processingTask != nil {
+                    self.hotkey.invalidateTap()
+                    self.cancelProcessing()
+                } else {
+                    self.startRecording()
+                    if !self.isRecording { self.hotkey.invalidateTap() }
+                }
             }
         }
         hotkey.onUp = { [weak self] in
@@ -120,7 +129,11 @@ final class AppState: ObservableObject {
 
     func startRecording() {
         log("▶ startRecording() вызван (mic=\(micOK) isRec=\(isRecording) limit=\(UsageTracker.shared.isLimitReached))")
-        guard !isRecording else { return }
+        guard !isRecording, processingTask == nil else { return }
+        guard !recorder.isFinalizing else {
+            Pill.shared.showError("Аудиозапись ещё закрывается")
+            return
+        }
         guard micOK else {
             Pill.shared.showError("Нет доступа к микрофону")
             log("❌ Нет доступа к микрофону")
@@ -132,7 +145,7 @@ final class AppState: ObservableObject {
             return
         }
 
-        generation += 1  // invalidate any in-flight whisper task
+        generation += 1
 
         // Snapshot Shift state at start — Shift held = user wants this dictation
         // to stay 100% local (no OpenAI round-trip).
@@ -142,19 +155,29 @@ final class AppState: ObservableObject {
         Pill.shared.setWillSkipPolish(willSkip)
         if shiftHeldAtStart { log("⇧ Shift зажат — полировка пропущена для этой диктовки") }
 
-        let (devID, devLabel) = resolveInputDevice()
         let useTinyASR = ModelManager.shared.recognitionEngine == .tinyASR
-        guard recorder.start(deviceID: devID, useTinyASR: useTinyASR) else {
+        guard recorder.start(device: { self.resolveInputDevice() }, useTinyASR: useTinyASR) else {
             Pill.shared.showError("Ошибка аудио")
             log("❌ Не удалось запустить запись")
             return
         }
-        log("🎙 Источник: \(devLabel)")
+
+        contextTask = nil
+        contextProcess = nil
+        if UserDefaults.standard.bool(forKey: WindowContext.preferenceKey),
+           let app = NSWorkspace.shared.frontmostApplication,
+           app.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            let pid = app.processIdentifier
+            let bundle = app.bundleIdentifier
+            contextProcess = pid
+            contextTask = Task { await WindowContext.capture(processID: pid, bundleIdentifier: bundle) }
+        }
 
         isRecording = true
         seconds = 0
         Pill.shared.show()
         log("▶ Запись началась")
+        diagnostics.notice("Recording started")
 
         // Таймер в .common-режиме + tolerance: счётчик секунд не замирает, даже когда
         // главный run-loop уходит в tracking-режим (перетаскивание пилюли, меню и т.п.),
@@ -164,7 +187,6 @@ final class AppState: ObservableObject {
                 guard let self, self.isRecording else { return }
                 self.seconds += 1
                 Pill.shared.update(seconds: self.seconds)
-                self.recorder.sampleLegacyPeak()
             }
         }
         t.tolerance = 0.15
@@ -198,34 +220,52 @@ final class AppState: ObservableObject {
         let polishSettings = Polisher.loadSettings()
         let skipPolish = shiftHeldAtStart || !NetworkMonitor.shared.isOnline
 
-        // Track this job in the in-flight queue. The badge shows how many
-        // recordings are still pending insertion.
-        self.inFlightCount += 1
-        Pill.shared.setQueueCount(self.inFlightCount)
+        inFlightCount = 1
+        Pill.shared.setQueueCount(inFlightCount)
+        processingRecording = recording
+        diagnostics.notice("Processing started")
 
-        Task.detached(priority: .userInitiated) {
+        processingTask = Task.detached(priority: .userInitiated) {
+            defer {
+                Task { @MainActor in self.processingDidEnd() }
+            }
             let raw: String?
             if await recording.waitUntilFinalized() {
-                defer { try? FileManager.default.removeItem(at: recording.url) }
+                guard !Task.isCancelled else { return }
                 let peak = recording.peak
                 if peak > -150 && peak < self.silenceThreshold {
-                    recording.recognition?.cancel()
+                    recording.cancelRecognition()
+                    try? FileManager.default.removeItem(at: recording.url)
+                    raw = nil
+                } else if !FileManager.default.fileExists(atPath: recording.url.path) {
+                    recording.cancelRecognition()
                     raw = nil
                 } else if let streamed = await recording.recognition?.finish() {
-                    await MainActor.run { self.log("Распознавание завершено · TinyASR") }
+                    await MainActor.run {
+                        self.log("Распознавание завершено · TinyASR")
+                        self.diagnostics.notice("TinyASR completed")
+                    }
                     raw = streamed
                 } else {
+                    guard !Task.isCancelled else { return }
+                    await MainActor.run { self.diagnostics.notice("Whisper started") }
                     raw = await Whisper.run(wav: recording.url, initialPrompt: whisperPrompt)
                     if raw != nil {
-                        await MainActor.run { self.log("Распознавание завершено · Whisper") }
+                        await MainActor.run {
+                            self.log("Распознавание завершено · Whisper")
+                            self.diagnostics.notice("Whisper completed")
+                        }
                     }
                 }
             } else {
-                recording.recognition?.cancel()
-                recording.discardWhenFinalized()
-                await MainActor.run { self.log("⚠️ Запись не завершилась вовремя") }
+                recording.cancelRecognition()
+                await MainActor.run {
+                    self.log("Аудиозапись не закрылась вовремя · файл оставлен в папке восстановления")
+                    self.diagnostics.error("Audio finalization timed out")
+                }
                 raw = nil
             }
+            guard !Task.isCancelled else { return }
 
             // 2. Алиасы словаря — детерминированно и быстро. Это «быстрый» текст,
             //    который можно вставить немедленно, не дожидаясь облака.
@@ -237,10 +277,8 @@ final class AppState: ObservableObject {
             }
             guard let baseText, !baseText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 await MainActor.run {
-                    self.inFlightCount = max(0, self.inFlightCount - 1)
-                    Pill.shared.setQueueCount(self.inFlightCount)
                     self.log("⚠️ Пустой результат (тишина или ошибка распознавания)")
-                    if self.generation == gen && self.inFlightCount == 0 { Pill.shared.hide() }
+                    Pill.shared.hide()
                 }
                 return
             }
@@ -251,7 +289,9 @@ final class AppState: ObservableObject {
 
             guard reason.1 else {
                 // Без полировки — вставляем быстрый текст сразу.
-                await self.finishJob(text: baseText, gen: gen, candidates: [])
+                if await self.finishJob(text: baseText, gen: gen, candidates: []) != nil {
+                    try? FileManager.default.removeItem(at: recording.url)
+                }
                 return
             }
 
@@ -265,13 +305,26 @@ final class AppState: ObservableObject {
                 await Polisher.polish(text: baseText, terms: canonicalTerms, settings: polishSettings)
             }
 
-            if let result = await self.awaitWithinDeadline(polishTask, seconds: self.polishInjectDeadline) {
+            let polished = await withTaskCancellationHandler {
+                await self.awaitWithinDeadline(polishTask, seconds: self.polishInjectDeadline)
+            } onCancel: {
+                polishTask.cancel()
+            }
+            guard !Task.isCancelled else { return }
+            if let result = polished {
                 // Облако успело — вставляем отполированный текст.
                 await MainActor.run { Pill.shared.setCloudInFlight(false) }
-                await self.finishJob(text: result.text, gen: gen, candidates: result.candidates)
+                if await self.finishJob(text: result.text, gen: gen, candidates: result.candidates) != nil {
+                    try? FileManager.default.removeItem(at: recording.url)
+                }
             } else {
                 // Дедлайн вышел — вставляем быстрый текст немедленно.
                 let finished = await self.finishJob(text: baseText, gen: gen, candidates: [])
+                guard let finished else {
+                    polishTask.cancel()
+                    return
+                }
+                try? FileManager.default.removeItem(at: recording.url)
                 await MainActor.run {
                     Pill.shared.setCloudInFlight(false)
                     self.log("⚡️ Облако тормозит — вставил быстрый текст, полировка догрузится в историю")
@@ -283,17 +336,36 @@ final class AppState: ObservableObject {
                         for c in result.candidates {
                             Vocabulary.shared.recordCandidate(canonical: c.canonical, raw: c.raw)
                         }
-                        if let finished {
-                            let polished = CmuxContext.apply(finished.terms, to: result.text)
-                                .trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !polished.isEmpty, polished != finished.text else { return }
-                            self.updateHistoryText(id: finished.id, to: polished)
-                            self.log("✨ Полировка догрузилась — история обновлена")
-                        }
+                        let polished = CmuxContext.apply(finished.terms, to: result.text)
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !polished.isEmpty, polished != finished.text else { return }
+                        self.updateHistoryText(id: finished.id, to: polished)
+                        self.log("✨ Полировка догрузилась — история обновлена")
                     }
                 }
             }
         }
+    }
+
+    func cancelProcessing() {
+        guard let processingTask, !processingTask.isCancelled else { return }
+        processingTask.cancel()
+        processingRecording?.cancelRecognition()
+        Pill.shared.showError("Распознавание отменено")
+        log("Распознавание отменено · аудио оставлено в папке восстановления")
+        diagnostics.notice("Processing cancelled")
+    }
+
+    private func processingDidEnd() {
+        Pill.shared.setCloudInFlight(false)
+        inFlightCount = 0
+        Pill.shared.setQueueCount(0)
+        processingTask = nil
+        processingRecording = nil
+        contextTask?.cancel()
+        contextTask = nil
+        contextProcess = nil
+        diagnostics.notice("Processing ended")
     }
 
     // Дедлайн вставки: сколько максимум ждать облачную полировку, прежде чем
@@ -332,26 +404,27 @@ final class AppState: ObservableObject {
 
     @MainActor @discardableResult
     private func finishJob(text: String, gen: Int, candidates: [Polisher.Candidate]) async -> FinishedDictation? {
+        let context = await contextTask?.value
+        guard !Task.isCancelled else { return nil }
         var terms: [String] = []
-        var capturedWindow: WindowContext.Capture?
-        if generation == gen,
-           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           UserDefaults.standard.bool(forKey: WindowContext.preferenceKey),
-           let target = NSWorkspace.shared.frontmostApplication,
-           target.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-            let pid = target.processIdentifier
-            let context = await WindowContext.capture(processID: pid, bundleIdentifier: target.bundleIdentifier)
-            if generation == gen, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
-                if let context, context.matchesFocusedWindow(processID: pid) {
-                    capturedWindow = context
+        var canPaste = true
+        if let pid = contextProcess {
+            if let context {
+                let matches = await context.matchesDestination(processID: pid)
+                canPaste = matches && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+                if canPaste {
                     terms = context.terms
-                    let source = context.lineCount.map { "\($0) строк · " } ?? ""
+                    let source = context.lineCount.map { "cmux · \($0) строк · " } ?? ""
                     log("Контекст окна · \(source)\(terms.count) терминов")
-                } else {
-                    log("Контекст окна · текст недоступен")
+                    diagnostics.notice("Context read: \(context.lineCount ?? 0, privacy: .public) lines, \(terms.count, privacy: .public) terms")
                 }
+            } else {
+                canPaste = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+                log("Контекст окна · текст недоступен")
+                diagnostics.notice("Context unavailable")
             }
         }
+        guard !Task.isCancelled else { return nil }
         let isLatest = generation == gen
 
         if !candidates.isEmpty {
@@ -359,15 +432,15 @@ final class AppState: ObservableObject {
             self.log("📚 \(candidates.count) кандидат(ов) в словарь")
         }
 
-        self.inFlightCount = max(0, self.inFlightCount - 1)
-        Pill.shared.setQueueCount(self.inFlightCount)
-
         let adjusted = CmuxContext.apply(terms, to: text)
-        if adjusted != text { log("Написание уточнено по контексту окна") }
+        if adjusted != text {
+            log("Написание уточнено по контексту окна")
+            diagnostics.notice("Context adjusted transcription")
+        }
         let clean = adjusted.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else {
             self.log("⚠️ Пустой результат")
-            if isLatest && self.inFlightCount == 0 { Pill.shared.hide() }
+            if isLatest { Pill.shared.hide() }
             return nil
         }
 
@@ -379,12 +452,18 @@ final class AppState: ObservableObject {
         if isLatest {
             self.log("✅ \"\(String(clean.prefix(60)))\"  [\(used)/\(limit) слов]")
             Pill.shared.showResult(clean)
-            self.injectText(clean, gen: gen, context: capturedWindow)
+            if canPaste {
+                await self.injectText(clean, gen: gen, context: context, destination: contextProcess)
+            } else {
+                self.log("Окно или панель сменились · текст сохранён в истории")
+                diagnostics.notice("Paste skipped: destination changed")
+            }
         } else {
             // Новая запись уже стартовала — не вставляем, чтобы не уронить текст
             // в чужой контекст. Транскрипт уже в истории, можно скопировать кликом.
             self.log("💾 Фоновая запись готова, добавлена в историю (новая запись активна — не вставляем)")
         }
+        guard !Task.isCancelled else { return nil }
         return entryID.map { FinishedDictation(id: $0, text: clean, terms: terms) }
     }
 
@@ -446,13 +525,12 @@ final class AppState: ObservableObject {
         return ("✨ Полировка → OpenAI \(settings.model) (текст \(len) симв.)", true)
     }
 
-    private func injectText(_ text: String, gen: Int, context: WindowContext.Capture?) {
-        let processID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+    private func injectText(_ text: String, gen: Int, context: WindowContext.Capture?, destination: pid_t?) async {
+        let processID = destination ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
         if let processID, processID != ProcessInfo.processInfo.processIdentifier {
-            Injector.paste(text) { [weak self] in
-                self?.generation == gen
-                    && NSWorkspace.shared.frontmostApplication?.processIdentifier == processID
-                    && context?.matchesFocusedWindow(processID: processID) != false
+            await Injector.paste(text) {
+                if let context, !(await context.matchesDestination(processID: processID)) { return false }
+                return self.generation == gen && NSWorkspace.shared.frontmostApplication?.processIdentifier == processID
             }
         } else {
             NSPasteboard.general.clearContents()

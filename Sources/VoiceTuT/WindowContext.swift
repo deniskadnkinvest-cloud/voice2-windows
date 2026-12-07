@@ -7,27 +7,39 @@ enum WindowContext {
     struct Capture: @unchecked Sendable {
         let terms: [String]
         let lineCount: Int?
-        // AX elements are immutable references to a specific remote UI element.
-        fileprivate let window: AXUIElement
+        let terminal: CmuxContext.Target?
+        // AX elements are references to a specific remote UI element.
+        fileprivate let window: AXUIElement?
 
         func matchesFocusedWindow(processID: pid_t) -> Bool {
+            guard let window else { return terminal != nil }
             guard let focused = WindowContext.focusedWindow(processID: processID) else { return false }
             return CFEqual(window, focused)
+        }
+
+        func matchesDestination(processID: pid_t) async -> Bool {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let matchesWindow = self.matchesFocusedWindow(processID: processID)
+                    let matchesTerminal = self.terminal.map { CmuxContext.focusedTerminal() == $0 } ?? true
+                    continuation.resume(returning: matchesWindow && matchesTerminal)
+                }
+            }
         }
     }
 
     static func capture(processID: pid_t, bundleIdentifier: String?) async -> Capture? {
-        if bundleIdentifier == CmuxContext.bundleIdentifier,
-           let window = focusedWindow(processID: processID) {
-            if let context = await CmuxContext.capture() {
-                let result = Capture(terms: context.terms, lineCount: context.lineCount, window: window)
-                return result.matchesFocusedWindow(processID: processID) ? result : nil
-            }
-        }
-
-        return await withCheckedContinuation { continuation in
+        await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                continuation.resume(returning: readAccessibleWindow(processID: processID))
+                if bundleIdentifier == CmuxContext.bundleIdentifier {
+                    let window = focusedWindow(processID: processID)
+                    let capture = CmuxContext.capture().map {
+                        Capture(terms: $0.terms, lineCount: $0.lineCount, terminal: $0.target, window: window)
+                    }
+                    continuation.resume(returning: capture)
+                } else {
+                    continuation.resume(returning: readAccessibleWindow(processID: processID))
+                }
             }
         }
     }
@@ -127,6 +139,6 @@ enum WindowContext {
               !visibleText.isEmpty else { return nil }
 
         let text = visibleText.reversed().joined(separator: "\n")
-        return Capture(terms: CmuxContext.terms(in: text), lineCount: nil, window: window)
+        return Capture(terms: CmuxContext.terms(in: text), lineCount: nil, terminal: nil, window: window)
     }
 }

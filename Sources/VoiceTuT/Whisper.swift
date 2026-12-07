@@ -1,6 +1,32 @@
+import Darwin
 import Foundation
+import OSLog
 
 enum Whisper {
+    private static let logger = Logger(subsystem: "com.voicetut.local", category: "dictation")
+
+    private final class Worker: @unchecked Sendable {
+        private let lock = NSLock()
+        private var process: Process?
+        private var stopped = false
+
+        func attach(_ process: Process) {
+            lock.withLock {
+                self.process = process
+                if stopped, process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            }
+        }
+
+        @discardableResult
+        func stop() -> Bool {
+            lock.withLock {
+                stopped = true
+                guard let process, process.isRunning else { return false }
+                return kill(process.processIdentifier, SIGKILL) == 0
+            }
+        }
+    }
+
     static var cli: String { Bundle.main.resourcePath! + "/whisper-cli" }
 
     /// Путь к модели — берём из ModelManager (user-downloaded или legacy bundled).
@@ -14,12 +40,10 @@ enum Whisper {
         }
         guard let model = await Whisper.model else {
             print("[Whisper] model not configured — run onboarding")
-            try? FileManager.default.removeItem(at: wav)
             return nil
         }
         guard FileManager.default.fileExists(atPath: model) else {
             print("[Whisper] model not found at: \(model)")
-            try? FileManager.default.removeItem(at: wav)
             return nil
         }
 
@@ -36,32 +60,37 @@ enum Whisper {
         p.standardOutput = outPipe
         p.standardError  = errPipe
 
-        do {
-            try p.run()
-        } catch {
-            print("[Whisper] Launch error: \(error)")
-            try? FileManager.default.removeItem(at: wav)
-            return nil
-        }
-
-        // Drain both pipes while Whisper is running, including long transcripts.
-        async let stderr = read(errPipe.fileHandleForReading)
-        async let stdout = read(outPipe.fileHandleForReading)
-
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            DispatchQueue.global().async {
-                p.waitUntilExit()
-                continuation.resume()
+        let worker = Worker()
+        let raw = await withTaskCancellationHandler {
+            guard !Task.isCancelled else { return "" }
+            do {
+                try p.run()
+            } catch {
+                logger.error("Whisper launch failed")
+                return ""
             }
-        }
+            worker.attach(p)
+            let timeout = DispatchWorkItem {
+                if worker.stop() { logger.error("Whisper exceeded its 90-second limit") }
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 90, execute: timeout)
+            defer { timeout.cancel() }
 
-        let errData = await stderr
-        if let errText = String(data: errData, encoding: .utf8), !errText.isEmpty {
-            print("[Whisper] stderr: \(errText.prefix(400))")
+            async let stderr = read(errPipe.fileHandleForReading)
+            async let stdout = read(outPipe.fileHandleForReading)
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                DispatchQueue.global().async {
+                    p.waitUntilExit()
+                    continuation.resume()
+                }
+            }
+            _ = await stderr
+            let output = await stdout
+            guard !Task.isCancelled, p.terminationStatus == 0 else { return "" }
+            return String(data: output, encoding: .utf8) ?? ""
+        } onCancel: {
+            worker.stop()
         }
-
-        let raw = String(data: await stdout, encoding: .utf8) ?? ""
-        try? FileManager.default.removeItem(at: wav)
 
         let text = raw
             .components(separatedBy: "\n")
@@ -70,7 +99,6 @@ enum Whisper {
             .joined(separator: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        print("[Whisper] \"\(String(text.prefix(60)))\"")
         return text.isEmpty ? nil : text
     }
 

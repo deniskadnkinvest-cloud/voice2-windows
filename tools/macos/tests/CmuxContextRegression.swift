@@ -34,6 +34,13 @@ struct CmuxContextRegression {
         precondition(CmuxContext.apply(adjacentTitles, to: "Давай speaking club и миниап.") ==
                      "Давай Speaking Club и Mini App.")
         precondition(CmuxContext.apply(chatTerms, to: "Speaking club and wave or pay.") == "Speaking club and wave or pay.")
+        let busyChat = "WayForPay OpenRouter\n" + (1...119).map { "ToolResult\($0)" }.joined(separator: "\n")
+        let busyTerms = CmuxContext.terms(in: busyChat)
+        precondition(busyTerms.contains("WayForPay") && busyTerms.contains("OpenRouter"))
+        precondition(CmuxContext.apply(busyTerms, to: "Смотрю в openrouter и проверяю вэй фор пэй.") ==
+                     "Смотрю в OpenRouter и проверяю WayForPay.")
+        precondition(CmuxContext.apply(chatTerms, to: "Обсудим спикинг клуб и трибьют.") ==
+                     "Обсудим Speaking Club и Tribute.")
         print("cmux context window, mixed-script correction and ambiguity guards passed.")
     }
 }

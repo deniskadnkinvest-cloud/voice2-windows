@@ -14,7 +14,7 @@ enum CmuxContext {
         "api": ("API", ["апи", "эй пи ай"]),
         "claude": ("Claude", ["клод", "клауд", "клауде"]),
         "cmux": ("cmux", ["смюкс", "кмюкс", "смакс", "симукс"]),
-        "codex": ("Codex", ["кодекс", "кодекса"]),
+        "codex": ("Codex", ["кодекс", "кодекса", "кодес", "кодэкс"]),
         "docker": ("Docker", ["докер", "докера"]),
         "github": ("GitHub", ["гитхаб", "гит хаб"]),
         "huggingface": ("Hugging Face", ["hugen face", "huggen face", "haggen face", "хаггинг фейс", "хагинг фейс"]),
@@ -256,7 +256,8 @@ enum CmuxContext {
                     || after.first.map({ "/_@-`".contains($0) }) == true
                     || (after.first == "." && after.dropFirst().first?.isLetter == true) { continue }
                 let cyrillic = hasCyrillic(spoken)
-                if cyrillic && (canonical == "Codex" || canonical == "Docker") {
+                let ambiguousCodex = canonical == "Codex" && ["кодекс", "кодекса"].contains(rawKey)
+                if cyrillic && (ambiguousCodex || canonical == "Docker") {
                     func neighbour(at position: Int) -> String? {
                         guard matches.indices.contains(position) else { return nil }
                         let other = matches[position].range
@@ -268,9 +269,11 @@ enum CmuxContext {
                     }
                     let previous = neighbour(at: start - 1) ?? ""
                     let next = neighbour(at: index + 1) ?? ""
-                    if canonical == "Codex" {
-                        guard ["задач", "задачам", "задачи", "docker"].contains(previous)
-                                || ["docker", "докер"].contains(next) else { continue }
+                    if ambiguousCodex {
+                        let technicalLead = ["задач", "задачам", "задачи", "docker",
+                                             "запустить", "запусти", "запускаю", "запустим",
+                                             "установить", "установи"]
+                        guard technicalLead.contains(previous) || ["docker", "докер"].contains(next) else { continue }
                     } else {
                         guard ["codex", "кодекс", "кодекса", "контейнер", "контейнеры", "контейнеров"]
                             .contains(previous) else { continue }
@@ -288,7 +291,7 @@ enum CmuxContext {
                     $0.dropFirst().contains(where: \.isUppercase) && $0.contains(where: \.isLowercase)
                 }
                 let distinctiveName = mixedCaseToken || contextualAliases[compact(canonical)] != nil
-                let contextOnly = ["API", "Codex", "Docker", "Tribute"].contains(canonical)
+                let contextOnly = ["API", "Docker", "Tribute"].contains(canonical) || ambiguousCodex
                     || (canonical == "Claude" && rawKey != "клауде")
                 if !contextual.isEmpty, remembered.isEmpty, distinctiveName, !contextOnly,
                    !canonical.contains(","), rawKey != Correction.key(canonical), rawKey.count >= 5 {

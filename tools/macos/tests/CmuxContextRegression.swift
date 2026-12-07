@@ -91,6 +91,13 @@ struct CmuxContextRegression {
         let conflict: Set<CmuxContext.Correction> = [.init(raw: "хагген фейс", canonical: "HaggenFace")]
         precondition(persisted.observeContext(second) == 0 && persisted.observeContext(conflict) == 0)
         for _ in 0..<3 { precondition(persisted.observeContext(second) == 0) }
+        let codexContext = CmuxContext.terms(in: "Claude и Codex.")
+        let launchCodex = CmuxContext.resolve(codexContext, in: "Мне нужно запустить кодекс. Проверим кодес.")
+        precondition(launchCodex.text == "Мне нужно запустить Codex. Проверим Codex.")
+        precondition(launchCodex.observations == [.init(raw: "кодес", canonical: "Codex")])
+        precondition(CmuxContext.apply(codexContext, to: "Открыть кодекс. Обсудить статью с Клодом.") ==
+                     "Открыть кодекс. Обсудить статью с Клодом.")
+        precondition(CmuxContext.apply([], to: "Мне нужно запустить кодекс.") == "Мне нужно запустить кодекс.")
         print("cmux context window, mixed-script correction and ambiguity guards passed.")
     }
 }

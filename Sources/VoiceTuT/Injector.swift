@@ -5,13 +5,14 @@ import Cocoa
 // After paste the transcribed text stays in clipboard so the user can Cmd+V manually.
 
 enum Injector {
-    static func paste(_ text: String) {
+    @MainActor static func paste(_ text: String, canPaste: @escaping @MainActor () -> Bool) {
         // Write text to clipboard immediately.
         writeClipboard(text)
 
         // Re-write right before sending Cmd+V to survive any race where the
         // target app or system briefly overwrites the pasteboard during activation.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            guard canPaste() else { return }
             writeClipboard(text)
 
             let src = CGEventSource(stateID: .hidSystemState)

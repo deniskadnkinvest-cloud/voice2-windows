@@ -35,9 +35,9 @@ original app if the update fails to launch. Existing downloaded models and
 preferences stay in place.
 
 
-## cmux context
+## Dictation context
 
-Enable the cmux context toggle to use recent screen text from the active cmux
-terminal when dictation starts. VoiceTuT looks for written terms and applies
-matching spellings locally. The screen text stays in memory and is excluded from
-cloud polishing. The toggle is off by default.
+Enable window context to use accessible text in the window receiving the
+dictation. VoiceTuT uses recent terminal lines in cmux and macOS Accessibility
+text in other apps. It applies matching spellings on the Mac after optional
+cloud polishing. This setting is disabled by default.

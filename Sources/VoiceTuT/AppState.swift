@@ -38,7 +38,6 @@ final class AppState: ObservableObject {
 
     private let recorder = Recorder()
     private let hotkey   = Hotkey()
-    private var contextTerms: Task<CmuxContext.Capture?, Never>?
     private var timer: Timer?
     private var seconds = 0
 
@@ -49,9 +48,6 @@ final class AppState: ObservableObject {
     // used to drop stale results entirely; that lost work on accidental double-tap.
     private var generation = 0
 
-    private var prevApp: NSRunningApplication?
-    private var targetApp: NSRunningApplication?
-    private let myBundle = Bundle.main.bundleIdentifier ?? "com.voicetut.local"
 
     // Captured at recording-start: Shift held = skip LLM polish for this dictation.
     private var shiftHeldAtStart = false
@@ -79,8 +75,6 @@ final class AppState: ObservableObject {
                 self?.stopRecording()
             }
         }
-
-        trackFrontmostApp()
 
         loadHistory()
 
@@ -138,7 +132,6 @@ final class AppState: ObservableObject {
             return
         }
 
-        targetApp = prevApp
         generation += 1  // invalidate any in-flight whisper task
 
         // Snapshot Shift state at start — Shift held = user wants this dictation
@@ -155,12 +148,6 @@ final class AppState: ObservableObject {
             Pill.shared.showError("Ошибка аудио")
             log("❌ Не удалось запустить запись")
             return
-        }
-        if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == CmuxContext.bundleIdentifier,
-           UserDefaults.standard.bool(forKey: CmuxContext.preferenceKey) {
-            contextTerms = Task { await CmuxContext.capture() }
-        } else {
-            contextTerms = nil
         }
         log("🎙 Источник: \(devLabel)")
 
@@ -200,13 +187,9 @@ final class AppState: ObservableObject {
             return
         }
 
-        let contextTerms = self.contextTerms
-        self.contextTerms = nil
-
         log("⏸ Остановлено, получаю текст…")
         Pill.shared.showTranscribing()
 
-        let target = targetApp
         let gen = self.generation  // captured — identifies this specific recording
 
         // Snapshot vocabulary + polisher settings on the main actor before detaching.
@@ -262,29 +245,13 @@ final class AppState: ObservableObject {
                 return
             }
 
-            let capturedContext = await contextTerms?.value
-            let termsFromPanel = capturedContext?.terms ?? []
-            if contextTerms != nil {
-                await MainActor.run {
-                    if let capturedContext {
-                        self.log("Контекст cmux · прочитано \(capturedContext.lineCount) из \(CmuxContext.lineLimit) строк · \(termsFromPanel.count) терминов")
-                    } else {
-                        self.log("Контекст cmux · панель не прочитана")
-                    }
-                }
-            }
-            let fastText = CmuxContext.apply(termsFromPanel, to: baseText)
-            if fastText != baseText {
-                await MainActor.run { self.log("Написание уточнено по контексту cmux") }
-            }
-
-            // Context from the terminal stays local, even when polishing is enabled.
+            // Window context is applied locally at insertion, after any cloud processing.
             let reason = self.polishDecisionReason(text: baseText, settings: polishSettings, skip: skipPolish)
             await MainActor.run { self.log(reason.0) }
 
             guard reason.1 else {
                 // Без полировки — вставляем быстрый текст сразу.
-                await self.finishJob(text: fastText, gen: gen, target: target, candidates: [])
+                await self.finishJob(text: baseText, gen: gen, candidates: [])
                 return
             }
 
@@ -301,11 +268,10 @@ final class AppState: ObservableObject {
             if let result = await self.awaitWithinDeadline(polishTask, seconds: self.polishInjectDeadline) {
                 // Облако успело — вставляем отполированный текст.
                 await MainActor.run { Pill.shared.setCloudInFlight(false) }
-                let polished = CmuxContext.apply(termsFromPanel, to: result.text)
-                await self.finishJob(text: polished, gen: gen, target: target, candidates: result.candidates)
+                await self.finishJob(text: result.text, gen: gen, candidates: result.candidates)
             } else {
                 // Дедлайн вышел — вставляем быстрый текст немедленно.
-                let entryID = await self.finishJob(text: fastText, gen: gen, target: target, candidates: [])
+                let finished = await self.finishJob(text: baseText, gen: gen, candidates: [])
                 await MainActor.run {
                     Pill.shared.setCloudInFlight(false)
                     self.log("⚡️ Облако тормозит — вставил быстрый текст, полировка догрузится в историю")
@@ -317,10 +283,11 @@ final class AppState: ObservableObject {
                         for c in result.candidates {
                             Vocabulary.shared.recordCandidate(canonical: c.canonical, raw: c.raw)
                         }
-                        let polished = CmuxContext.apply(termsFromPanel, to: result.text).trimmingCharacters(in: .whitespacesAndNewlines)
-                        let fastClean = fastText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if let entryID, !polished.isEmpty, polished != fastClean {
-                            self.updateHistoryText(id: entryID, to: polished)
+                        if let finished {
+                            let polished = CmuxContext.apply(finished.terms, to: result.text)
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !polished.isEmpty, polished != finished.text else { return }
+                            self.updateHistoryText(id: finished.id, to: polished)
                             self.log("✨ Полировка догрузилась — история обновлена")
                         }
                     }
@@ -357,14 +324,35 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Завершение задачи на главном акторе: учёт очереди, история, авто-вставка
-    /// в активное приложение (только если запись всё ещё самая свежая).
-    /// Возвращает id созданной записи истории — чтобы фоновая полировка могла её обновить.
+    private struct FinishedDictation {
+        let id: UUID
+        let text: String
+        let terms: [String]
+    }
+
     @MainActor @discardableResult
-    private func finishJob(
-        text: String, gen: Int, target: NSRunningApplication?, candidates: [Polisher.Candidate]
-    ) -> UUID? {
-        let isLatest = (self.generation == gen)
+    private func finishJob(text: String, gen: Int, candidates: [Polisher.Candidate]) async -> FinishedDictation? {
+        var terms: [String] = []
+        var capturedWindow: WindowContext.Capture?
+        if generation == gen,
+           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           UserDefaults.standard.bool(forKey: WindowContext.preferenceKey),
+           let target = NSWorkspace.shared.frontmostApplication,
+           target.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            let pid = target.processIdentifier
+            let context = await WindowContext.capture(processID: pid, bundleIdentifier: target.bundleIdentifier)
+            if generation == gen, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+                if let context, context.matchesFocusedWindow(processID: pid) {
+                    capturedWindow = context
+                    terms = context.terms
+                    let source = context.lineCount.map { "\($0) строк · " } ?? ""
+                    log("Контекст окна · \(source)\(terms.count) терминов")
+                } else {
+                    log("Контекст окна · текст недоступен")
+                }
+            }
+        }
+        let isLatest = generation == gen
 
         if !candidates.isEmpty {
             for c in candidates { Vocabulary.shared.recordCandidate(canonical: c.canonical, raw: c.raw) }
@@ -374,7 +362,9 @@ final class AppState: ObservableObject {
         self.inFlightCount = max(0, self.inFlightCount - 1)
         Pill.shared.setQueueCount(self.inFlightCount)
 
-        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let adjusted = CmuxContext.apply(terms, to: text)
+        if adjusted != text { log("Написание уточнено по контексту окна") }
+        let clean = adjusted.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else {
             self.log("⚠️ Пустой результат")
             if isLatest && self.inFlightCount == 0 { Pill.shared.hide() }
@@ -389,13 +379,13 @@ final class AppState: ObservableObject {
         if isLatest {
             self.log("✅ \"\(String(clean.prefix(60)))\"  [\(used)/\(limit) слов]")
             Pill.shared.showResult(clean)
-            self.injectText(clean, target: target, myBundle: self.myBundle)
+            self.injectText(clean, gen: gen, context: capturedWindow)
         } else {
             // Новая запись уже стартовала — не вставляем, чтобы не уронить текст
             // в чужой контекст. Транскрипт уже в истории, можно скопировать кликом.
             self.log("💾 Фоновая запись готова, добавлена в историю (новая запись активна — не вставляем)")
         }
-        return entryID
+        return entryID.map { FinishedDictation(id: $0, text: clean, terms: terms) }
     }
 
     // Выбор устройства ввода по настройке `v2.audio.device`:
@@ -456,18 +446,18 @@ final class AppState: ObservableObject {
         return ("✨ Полировка → OpenAI \(settings.model) (текст \(len) симв.)", true)
     }
 
-    private func injectText(_ text: String, target: NSRunningApplication?, myBundle: String) {
-        let isSelfFront = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == myBundle
-
-        if isSelfFront {
-            // Voice2 own window is up — just put text on the clipboard.
-            // No focus-stealing, no auto-paste. User decides where to paste.
+    private func injectText(_ text: String, gen: Int, context: WindowContext.Capture?) {
+        let processID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        if let processID, processID != ProcessInfo.processInfo.processIdentifier {
+            Injector.paste(text) { [weak self] in
+                self?.generation == gen
+                    && NSWorkspace.shared.frontmostApplication?.processIdentifier == processID
+                    && context?.matchesFocusedWindow(processID: processID) != false
+            }
+        } else {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
-            log("📋 Voice2 во фронте — текст в буфер, без вставки")
-        } else {
-            // Some other app is up — paste into it without switching focus.
-            Injector.paste(text)
+            log("Текст скопирован в буфер обмена")
         }
     }
 
@@ -522,22 +512,6 @@ final class AppState: ObservableObject {
         NSWorkspace.shared.open(
             URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ListenEvent")!
         )
-    }
-
-    // MARK: - App tracking
-
-    private func trackFrontmostApp() {
-        if let a = NSWorkspace.shared.frontmostApplication, a.bundleIdentifier != myBundle {
-            prevApp = a
-        }
-        NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
-        ) { [weak self] n in
-            guard let self,
-                  let a = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                  a.bundleIdentifier != self.myBundle else { return }
-            Task { @MainActor [weak self] in self?.prevApp = a }
-        }
     }
 
     // MARK: - History

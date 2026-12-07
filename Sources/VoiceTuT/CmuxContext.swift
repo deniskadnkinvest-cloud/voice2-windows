@@ -3,7 +3,6 @@ import Foundation
 
 enum CmuxContext {
     static let bundleIdentifier = "com.cmuxterm.app"
-    static let preferenceKey = "v2.recognition.cmuxContext"
     static let lineLimit = 120
     private static let termLimit = 64
     private static let executable = URL(fileURLWithPath: "/Applications/cmux.app/Contents/Resources/bin/cmux")

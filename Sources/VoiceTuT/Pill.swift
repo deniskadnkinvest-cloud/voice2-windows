@@ -41,7 +41,7 @@ final class Pill {
 
     private init() {
         panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 290, height: 64),
+            contentRect: NSRect(x: 0, y: 0, width: PillView.diameter, height: PillView.diameter),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -67,6 +67,8 @@ final class Pill {
         let host = NSHostingView(rootView: PillView(state: state).preferredColorScheme(.dark))
         host.frame = panel.contentView!.bounds
         host.autoresizingMask = [.width, .height]
+        host.wantsLayer = true
+        host.layer?.backgroundColor = NSColor.clear.cgColor
         panel.contentView = host
 
         reposition()  // initial position only — dragging preserves position
@@ -217,203 +219,100 @@ final class Pill {
 // MARK: - SwiftUI view
 
 struct PillView: View {
+    static let diameter: CGFloat = 108
     @ObservedObject var state: PillState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var isIdle: Bool {
-        if case .idle = state.phase { return true }
-        return false
+    private enum Activity { case ready, recording, processing, sending, done, error }
+
+    private var activity: Activity {
+        switch state.phase {
+        case .idle: state.queueCount > 0 ? .processing : .ready
+        case .recording: .recording
+        case .transcribing: state.cloudInFlight ? .sending : .processing
+        case .done: .done
+        case .error: .error
+        }
     }
 
     var body: some View {
         ZStack {
-            if isIdle {
-                minimizedPill
-                    .transition(.scale(scale: 0.7).combined(with: .opacity))
-            } else {
-                pillContent
-                    .transition(.asymmetric(
-                        insertion: .scale(scale: 0.85).combined(with: .opacity),
-                        removal: .opacity
-                    ))
-            }
-        }
-        .animation(.spring(response: 0.25, dampingFraction: 0.8), value: state.phase)
-        // Иконка меняется не только по phase: отправка в облако и размер очереди —
-        // отдельные сигналы, по которым ведущий индикатор переключается. Анимируем и их,
-        // иначе смена «волны → отправка → кольцо» происходит рывком.
-        .animation(.spring(response: 0.25, dampingFraction: 0.8), value: state.cloudInFlight)
-        .animation(.spring(response: 0.25, dampingFraction: 0.8), value: state.queueCount)
-        .frame(width: 290, height: 64)
-    }
-
-    // Покоящаяся точка — всегда на экране, чтобы оператор видел где пилюля
-    // и что приложение живо. Серый микрофон = не записывает.
-    var minimizedPill: some View {
-        HStack {
-            Spacer()
-            ZStack {
-                Circle()
-                    .fill(PlanetTheme.card.opacity(0.86))
-                    .overlay(Circle().strokeBorder(PlanetTheme.edge, lineWidth: 1))
-                    .frame(width: 40, height: 40)
-                    .shadow(color: .black.opacity(0.2), radius: 8, x: 0, y: 2)
-                Image(systemName: "mic")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundColor(PlanetTheme.accent)
-            }
-            Spacer()
-        }
-        .opacity(0.78)
-    }
-
-    var pillContent: some View {
-        HStack(spacing: 10) {
-            leadingIndicator
-            Text(label)
-                .font(.system(size: 13, weight: .semibold, design: .rounded))
-                .foregroundColor(PlanetTheme.ink)
-                .lineLimit(2)
-            Spacer(minLength: 0)
-            queueBadge
-            skipHint
-        }
-        .padding(.horizontal, 12).padding(.vertical, 10)
-        .background(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(.ultraThinMaterial)
-                .overlay {
-                    RoundedRectangle(cornerRadius: 20)
-                        .fill(LinearGradient(colors: [PlanetTheme.card.opacity(0.94), PlanetTheme.canvas.opacity(0.87)],
-                                             startPoint: .topLeading, endPoint: .bottomTrailing))
-                }
-                .overlay {
-                    RoundedRectangle(cornerRadius: 20).strokeBorder(PlanetTheme.edge, lineWidth: 1)
-                }
-                .shadow(color: .black.opacity(0.3), radius: 14, x: 0, y: 4)
-        )
-        .padding(.horizontal, 7).padding(.vertical, 5)
-    }
-
-    // MARK: - Activity — что пилюля ДЕЛАЕТ прямо сейчас
-
-    // Раньше три разных процесса сливались в одно «кольцо загрузки», и оно
-    // даже всплывало во время записи (если в фоне ещё крутилась прошлая диктовка).
-    // Теперь у каждого процесса — свой однозначный визуал:
-    //   • .recording  — микрофон открыт, идёт захват звука → пульсирующий МИКРОФОН
-    //   • .sending    — текст ушёл в OpenAI на полировку     → облако ↑ (ОТПРАВКА)
-    //   • .processing — локальный whisper распознаёт          → КОЛЬЦО загрузки
-    // Приоритет: запись всегда главнее (оператор должен видеть, что его слышат),
-    // затем отправка в облако, затем локальная обработка.
-    private enum Activity { case recording, sending, processing, done, error, idle }
-
-    private var activity: Activity {
-        switch state.phase {
-        case .recording:    return .recording
-        case .done:         return .done
-        case .error:        return .error
-        case .idle:         return state.queueCount > 0 ? .processing : .idle
-        case .transcribing: return state.cloudInFlight ? .sending : .processing
-        }
-    }
-
-    // Ведущий индикатор — единственный источник правды о текущем состоянии.
-    @ViewBuilder
-    var leadingIndicator: some View {
-        ZStack {
+            Circle().fill(rim.opacity(0.13))
             Circle()
-                .fill(accentColor.opacity(0.18))
-                .frame(width: 38, height: 38)
-            switch activity {
-            case .recording:
-                // Пульсирующий микрофон (как было до анимации волной) — идёт захват звука.
-                Image(systemName: "mic.fill")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(.red)
-                    .symbolEffect(.pulse, isActive: true)
-            case .sending:
-                // ОТПРАВКА — текст летит в облако на полировку.
-                Image(systemName: "icloud.and.arrow.up.fill")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundColor(.yellow)
-                    .symbolEffect(.pulse, isActive: true)
-            case .processing:
-                // КОЛЬЦО — локальное распознавание (реальная загрузка).
-                ProgressView()
-                    .controlSize(.small)
-                    .scaleEffect(0.9)
-            case .done:
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(.green)
-            case .error:
-                Image(systemName: "exclamationmark.circle.fill")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(.red)
-            case .idle:
-                Image(systemName: "mic")
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundColor(.secondary)
-            }
+                .fill(RadialGradient(colors: glass, center: UnitPoint(x: 0.34, y: 0.24),
+                                     startRadius: 0, endRadius: 72))
+                .overlay { Circle().strokeBorder(rim.opacity(0.46), lineWidth: 3) }
+                .padding(5)
+            Circle().strokeBorder(rim.opacity(0.23), lineWidth: 1)
+                .padding(10)
+            symbol
         }
+        .foregroundStyle(PlanetTheme.ink)
+        .frame(width: Self.diameter, height: Self.diameter)
+        .clipShape(Circle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(status)
+        .help(status)
     }
 
-    private var accentColor: Color {
+    @ViewBuilder private var symbol: some View {
         switch activity {
-        case .recording:  return .red
-        case .sending:    return .yellow
-        case .processing: return .orange
-        case .done:       return .green
-        case .error:      return .red
-        case .idle:       return .secondary
-        }
-    }
-
-    // Сколько фоновых задач (Whisper/Polish) ещё крутится.
-    // Видим только при >= 2 — одна задача уже представлена основным состоянием.
-    @ViewBuilder
-    var queueBadge: some View {
-        if state.queueCount > 1 {
-            HStack(spacing: 2) {
-                Image(systemName: "tray.full.fill")
-                    .font(.system(size: 10, weight: .semibold))
-                Text("\(state.queueCount)")
-                    .font(.system(size: 11, weight: .semibold, design: .rounded))
-            }
-            .foregroundColor(.orange)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(Color.orange.opacity(0.18), in: Capsule())
-            .help("В очереди \(state.queueCount) записи")
-        }
-    }
-
-    // Подсказка справа: полировки не будет (оффлайн или Shift-skip).
-    // Это ортогонально активности — не подменяет волны/кольцо, висит сбоку
-    // мелкой серой иконкой. Прячем во время отправки (там уже видно облако).
-    @ViewBuilder
-    var skipHint: some View {
-        if (state.offline || state.willSkipPolish), activity != .sending {
-            Image(systemName: "icloud.slash")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundColor(.secondary)
-                .help(state.offline ? "Оффлайн — без полировки" : "Полировка пропущена для этой диктовки")
-        }
-    }
-
-    var label: String {
-        switch activity {
+        case .ready:
+            Image(systemName: "mic").font(.system(size: 32, weight: .light))
         case .recording:
-            if case .recording(let s) = state.phase { return "Запись \(s)с" }
-            return "Запись"
-        case .sending:    return "Отправка…"
-        case .processing: return "Распознаю…"
+            if case .recording(let seconds) = state.phase {
+                VStack(spacing: 5) {
+                    Image(systemName: "mic").font(.system(size: 23, weight: .light))
+                        .symbolEffect(.pulse, isActive: !reduceMotion)
+                    Text("\(seconds) с")
+                        .font(.system(size: 16, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                }
+            }
+        case .processing:
+            ProgressView().controlSize(.large).tint(rim)
+        case .sending:
+            Image(systemName: "icloud.and.arrow.up").font(.system(size: 28, weight: .light))
         case .done:
-            if case .done(let t) = state.phase { return t.isEmpty ? "Готово ✓" : "\"\(String(t.prefix(38)))\"" }
-            return "Готово ✓"
+            Image(systemName: "checkmark").font(.system(size: 36, weight: .medium))
+                .foregroundStyle(Color(red: 0.81, green: 0.98, blue: 0.91))
         case .error:
-            if case .error(let m) = state.phase { return m }
-            return "Ошибка"
-        case .idle:       return ""
+            Image(systemName: "exclamationmark").font(.system(size: 30, weight: .medium))
+                .foregroundStyle(rim)
+        }
+    }
+
+    private var glass: [Color] {
+        switch activity {
+        case .recording: [Color(red: 0.77, green: 0.58, blue: 0.98).opacity(0.93),
+                          Color(red: 0.36, green: 0.18, blue: 0.59).opacity(0.89)]
+        case .done: [Color(red: 0.24, green: 0.36, blue: 0.39).opacity(0.89),
+                     Color(red: 0.13, green: 0.20, blue: 0.24).opacity(0.89)]
+        case .processing, .sending: [Color(red: 0.40, green: 0.38, blue: 0.68).opacity(0.88),
+                                     Color(red: 0.22, green: 0.17, blue: 0.34).opacity(0.88)]
+        default: [Color(red: 0.25, green: 0.21, blue: 0.36).opacity(0.9),
+                  Color(red: 0.14, green: 0.10, blue: 0.24).opacity(0.88)]
+        }
+    }
+
+    private var rim: Color {
+        switch activity {
+        case .done: Color(red: 0.65, green: 0.82, blue: 0.77)
+        case .error: Color(red: 0.98, green: 0.64, blue: 0.75)
+        case .recording: Color(red: 0.84, green: 0.66, blue: 0.99)
+        default: PlanetTheme.accent
+        }
+    }
+
+    private var status: String {
+        switch activity {
+        case .ready: "Готов к диктовке"
+        case .recording: "Идёт запись"
+        case .processing: "Распознаём речь"
+        case .sending: "Обработка текста в облаке"
+        case .done: "Диктовка готова"
+        case .error:
+            if case .error(let message) = state.phase { message } else { "Ошибка" }
         }
     }
 }

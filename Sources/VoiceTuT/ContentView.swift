@@ -184,16 +184,8 @@ struct MainView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            ZStack {
-                Circle().fill(PlanetTheme.card.opacity(0.76))
-                Circle().strokeBorder(PlanetTheme.accent.opacity(0.55))
-                dictationSymbol
-                    .foregroundStyle(PlanetTheme.accent)
-            }
-            .frame(width: 76, height: 76)
-            .shadow(color: PlanetTheme.accent.opacity(0.23), radius: 18)
-            .accessibilityHidden(true)
-            .padding(.trailing, 16)
+            PillView(state: pill)
+                .padding(.trailing, 9)
         }
         .padding(25)
         .frame(minHeight: 270)
@@ -241,17 +233,6 @@ struct MainView: View {
         case .recording(let seconds): return "Запись · \(seconds) с"
         case .error(let message): return message
         default: return "Удерживай \(app.hotkeyKey.rawValue), пока говоришь."
-        }
-    }
-
-    @ViewBuilder private var dictationSymbol: some View {
-        if app.isRecording {
-            Image(systemName: "mic.fill").font(.system(size: 26, weight: .semibold))
-                .symbolEffect(.pulse, isActive: true)
-        } else if pill.phase == .transcribing {
-            ProgressView().controlSize(.large)
-        } else {
-            Image(systemName: "mic").font(.system(size: 26, weight: .semibold))
         }
     }
 
@@ -985,7 +966,7 @@ struct EditHistorySheet: View {
 
 struct ModelSection: View {
     @ObservedObject private var manager = ModelManager.shared
-    @AppStorage(CmuxContext.preferenceKey) private var useCmuxContext = false
+    @AppStorage(WindowContext.preferenceKey) private var useWindowContext = false
     @State private var showOnboarding = false
 
     var body: some View {
@@ -1004,20 +985,39 @@ struct ModelSection: View {
 
             if manager.recognitionEngine == .tinyASR {
                 let installed = StreamingRecognition.isInstalled
-                Label(installed ? "TinyASR распознаёт во время записи" : "TinyASR недоступен. Используется Whisper.",
+                Label(installed ? "Распознаёт во время записи" : "TinyASR недоступен",
                       systemImage: installed ? "waveform" : "exclamationmark.triangle")
                     .font(.system(size: 11))
                     .foregroundStyle(installed ? Color.secondary : Color.orange)
+            } else {
+                whisperModel
             }
 
             Divider()
 
+            Toggle("Учитывать контекст активного окна", isOn: $useWindowContext)
+                .toggleStyle(.switch)
+                .controlSize(.small)
+            if useWindowContext {
+                Text("Перед вставкой VoiceTuT уточняет написание по тексту, доступному в этом окне. Обработка проходит на Mac.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .sheet(isPresented: $showOnboarding) {
+            OnboardingView { showOnboarding = false }
+                .frame(width: 520)
+        }
+    }
+
+    private var whisperModel: some View {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text(manager.recognitionEngine == .tinyASR ? "Запасная модель Whisper" : "Модель Whisper")
+                Text("Модель Whisper")
                     .font(.system(size: 12, weight: .semibold))
                 Spacer()
-                if manager.isDownloading, let m = manager.downloadingModel {
-                    Text("\(m.displayName) · \(Int(manager.downloadProgress * 100))%")
+                if manager.isDownloading, let model = manager.downloadingModel {
+                    Text("\(model.displayName) · \(Int(manager.downloadProgress * 100))%")
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundColor(.accentColor)
                 }
@@ -1058,21 +1058,6 @@ struct ModelSection: View {
                     .font(.system(size: 10))
                     .foregroundColor(.red)
             }
-            Divider()
-            Toggle("Учитывать контекст cmux", isOn: $useCmuxContext)
-                .toggleStyle(.switch)
-                .controlSize(.small)
-            if useCmuxContext {
-                Text("VoiceTuT берёт написание терминов из последних строк активной панели cmux. Текст панели обрабатывается локально.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .padding(12)
-        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
-        .sheet(isPresented: $showOnboarding) {
-            OnboardingView { showOnboarding = false }
-                .frame(width: 520)
         }
     }
 }

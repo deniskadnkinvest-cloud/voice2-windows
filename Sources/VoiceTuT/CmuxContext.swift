@@ -13,7 +13,11 @@ enum CmuxContext {
     private static let contextualAliases: [String: (canonical: String, aliases: [String])] = [
         "api": ("API", ["апи", "эй пи ай"]),
         "cmux": ("cmux", ["смюкс", "кмюкс", "смакс", "симукс"]),
+        "codex": ("Codex", ["кодекс", "кодекса"]),
+        "docker": ("Docker", ["докер", "докера"]),
         "github": ("GitHub", ["гитхаб", "гит хаб"]),
+        "huggingface": ("Hugging Face", ["hugen face", "huggen face", "хаггинг фейс", "хагинг фейс"]),
+        "playwright": ("Playwright", ["playwrite", "play write", "плейрайт", "плей райт"]),
         "openrouter": ("OpenRouter", ["опен роутер", "оупен роутер", "опен рутер"]),
         "speakingclub": ("Speaking Club", ["спикинг клаб", "спикинг клуб"]),
         "miniapp": ("Mini App", ["миниап", "миниапп", "мини апп"]),
@@ -194,7 +198,7 @@ enum CmuxContext {
             for alias in known?.aliases ?? [] {
                 let key = sound(alias)
                 spellings[key, default: []].insert(canonical)
-                if !hasCyrillic(alias) { latinAliases.insert(key) }
+                if !hasCyrillic(alias) { latinAliases.insert(compact(alias)) }
             }
         }
         let matches = word.matches(in: text, range: NSRange(text.startIndex..., in: text))
@@ -216,10 +220,29 @@ enum CmuxContext {
                 let key = sound(spoken)
                 guard let choices = spellings[key], choices.count == 1,
                       let canonical = choices.first else { continue }
+                guard let boundary = Range(span, in: text) else { continue }
+                let before = text[..<boundary.lowerBound]
+                let after = text[boundary.upperBound...]
+                if before.last.map({ "/._@-`".contains($0) }) == true
+                    || after.first.map({ "/_@-`".contains($0) }) == true
+                    || (after.first == "." && after.dropFirst().first?.isLetter == true) { continue }
+                let cyrillic = hasCyrillic(spoken)
+                if cyrillic && (canonical == "Codex" || canonical == "Docker") {
+                    let previous = start > 0 ? original.substring(with: matches[start - 1].range).lowercased() : ""
+                    let next = index + 1 < matches.count
+                        ? original.substring(with: matches[index + 1].range).lowercased() : ""
+                    if canonical == "Codex" {
+                        guard ["задач", "задачам", "задачи", "docker"].contains(previous)
+                                || ["docker", "докер"].contains(next) else { continue }
+                    } else {
+                        guard ["codex", "кодекс", "кодекса", "контейнер", "контейнеры", "контейнеров"]
+                            .contains(previous) else { continue }
+                    }
+                }
                 let isLatinName = isRussianDictation
                     && ((canonical.filter(\.isUppercase).count > 1 && compact(spoken) == compact(canonical))
-                        || (start < index && latinAliases.contains(key)))
-                guard hasCyrillic(spoken) || isLatinName else { continue }
+                        || latinAliases.contains(compact(spoken)))
+                guard cyrillic || isLatinName else { continue }
                 result.replaceCharacters(in: span, with: canonical)
                 count = index - start + 1
                 break

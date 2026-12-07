@@ -41,6 +41,20 @@ struct CmuxContextRegression {
                      "Смотрю в OpenRouter и проверяю WayForPay.")
         precondition(CmuxContext.apply(chatTerms, to: "Обсудим спикинг клуб и трибьют.") ==
                      "Обсудим Speaking Club и Tribute.")
+        let tools = CmuxContext.terms(in: """
+        Неиспользуемые модели Hugging Face. Временные данные Google, Playwright, Python и macOS.
+        Активные задачи Claude, Codex, Docker, проекты и документы.
+        """)
+        let dictatedTools = "Возьму Hugen Face и подключу Google PlayWrite. Скажи, что по задачам кодекса Докер."
+        precondition(CmuxContext.apply(tools, to: dictatedTools) ==
+                     "Возьму Hugging Face и подключу Google Playwright. Скажи, что по задачам Codex Docker.")
+        precondition(CmuxContext.apply([], to: dictatedTools) == dictatedTools)
+        precondition(CmuxContext.apply(tools, to: "I wrote a play. Ask about the codex.") ==
+                     "I wrote a play. Ask about the codex.")
+        let ordinaryWords = "Обсудим статьи уголовного кодекса. В порту работает докер."
+        precondition(CmuxContext.apply(tools, to: ordinaryWords) == ordinaryWords)
+        let command = "Запусти docker compose и проверь /opt/docker/config и /usr/bin/playwrite."
+        precondition(CmuxContext.apply(tools, to: command) == command)
         print("cmux context window, mixed-script correction and ambiguity guards passed.")
     }
 }

@@ -22,6 +22,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN"        "$APP/Contents/MacOS/VoiceTuT"
 cp "Sources/VoiceTuT/Info.plist" "$APP/Contents/Info.plist"
+cp -X Resources/macOS/VoiceTuT.icns Resources/macOS/VoiceTuT-Planet.jpg "$APP/Contents/Resources/"
 
 [ -f "$WHISPER_SRC" ] && cp "$WHISPER_SRC" "$APP/Contents/Resources/whisper-cli" \
     || { echo "❌ whisper-cli не найден: $WHISPER_SRC"; exit 1; }
@@ -64,6 +65,7 @@ if [ -d "$INST" ]; then
     rm -f "$INST/Contents/MacOS/Voice2"  # вычищаем мусорный файл от прежних сборок
     cp "$APP/Contents/MacOS/VoiceTuT"  "$INST/Contents/MacOS/VoiceTuT"
     cp "$APP/Contents/Info.plist"    "$INST/Contents/Info.plist"
+    cp -X "$APP/Contents/Resources/VoiceTuT.icns" "$APP/Contents/Resources/VoiceTuT-Planet.jpg" "$INST/Contents/Resources/"
     # whisper-cli и модель: копируем только если их нет (они не меняются)
     [ -f "$INST/Contents/Resources/whisper-cli" ]   || cp "$APP/Contents/Resources/whisper-cli"  "$INST/Contents/Resources/whisper-cli"
     [ -f "$INST/Contents/Resources/ggml-small.bin" ] || cp "$APP/Contents/Resources/ggml-small.bin" "$INST/Contents/Resources/ggml-small.bin"

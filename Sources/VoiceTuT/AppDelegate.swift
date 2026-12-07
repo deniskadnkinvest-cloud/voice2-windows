@@ -10,7 +10,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
-        NSApp.applicationIconImage = makeIcon()
+        NSApp.applicationIconImage = PlanetTheme.icon ?? makeIcon()
         _ = AppState.shared
         _ = Pill.shared
         _ = ModelManager.shared
@@ -48,7 +48,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let ctrl = NSHostingController(rootView: OnboardingView { [weak self] in
             self?.onboardingWindow?.close()
             self?.onboardingWindow = nil
-        })
+        }
+        .preferredColorScheme(.dark)
+        .tint(PlanetTheme.accent))
         ctrl.view.frame = NSRect(x: 0, y: 0, width: 520, height: 460)
         let w = NSPanel(
             contentRect: ctrl.view.frame,
@@ -57,6 +59,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             defer: false
         )
         w.title = "VoiceTuT — настройка модели"
+        w.appearance = NSAppearance(named: .darkAqua)
         w.contentViewController = ctrl
         w.isReleasedWhenClosed = false
         w.center()
@@ -132,7 +135,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let ctrl = NSHostingController(rootView: ContentView())
-        ctrl.view.frame = NSRect(x: 0, y: 0, width: 440, height: 580)
+        ctrl.view.frame = NSRect(x: 0, y: 0, width: 900, height: 680)
 
         // Обычный NSWindow, НЕ NSPanel: у панелей особая семантика показа,
         // из-за которой окно не выходило на экран при открытии на старте
@@ -143,7 +146,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: false
         )
-        w.title = "VoiceTuT"
+        w.title = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "VoiceTuT"
+        w.appearance = NSAppearance(named: .darkAqua)
+        w.contentMinSize = NSSize(width: 650, height: 490)
         w.contentViewController = ctrl
         w.isReleasedWhenClosed = false
         w.isMovableByWindowBackground = true

@@ -31,6 +31,13 @@ cp -cR "$installed" "$work/candidate.app"
 xcrun swiftc -O -swift-version 5 -warnings-as-errors -target "$(uname -m)-apple-macosx14.0" \
     -module-cache-path "$work/cache" Sources/VoiceTuT/*.swift -o "$work/VoiceTuT"
 mv "$work/VoiceTuT" "$work/candidate.app/Contents/MacOS/VoiceTuT"
+cp -X Resources/macOS/VoiceTuT.icns Resources/macOS/VoiceTuT-Planet.jpg "$work/candidate.app/Contents/Resources/"
+plist="$work/candidate.app/Contents/Info.plist"
+if ! /usr/libexec/PlistBuddy -c 'Set :CFBundleIconFile VoiceTuT.icns' "$plist" 2>/dev/null; then
+    /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string VoiceTuT.icns' "$plist"
+fi
+plutil -lint "$plist"
+
 codesign --force --sign Voice2Dev --entitlements VoiceTuT.entitlements "$work/candidate.app"
 codesign --verify --strict "$work/candidate.app"
 requirement() { codesign -d -r- "$1" 2>&1 | sed -n '/^designated/p'; }

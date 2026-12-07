@@ -64,7 +64,7 @@ final class Pill {
         panel.isMovableByWindowBackground = true  // drag to reposition
         panel.isReleasedWhenClosed = false
 
-        let host = NSHostingView(rootView: PillView(state: state))
+        let host = NSHostingView(rootView: PillView(state: state).preferredColorScheme(.dark))
         host.frame = panel.contentView!.bounds
         host.autoresizingMask = [.width, .height]
         panel.contentView = host
@@ -253,17 +253,17 @@ struct PillView: View {
             Spacer()
             ZStack {
                 Circle()
-                    .fill(.ultraThinMaterial)
-                    .overlay(Circle().strokeBorder(.white.opacity(0.12), lineWidth: 0.5))
+                    .fill(PlanetTheme.card.opacity(0.86))
+                    .overlay(Circle().strokeBorder(PlanetTheme.edge, lineWidth: 1))
                     .frame(width: 40, height: 40)
                     .shadow(color: .black.opacity(0.2), radius: 8, x: 0, y: 2)
                 Image(systemName: "mic")
                     .font(.system(size: 15, weight: .medium))
-                    .foregroundColor(.secondary)
+                    .foregroundColor(PlanetTheme.accent)
             }
             Spacer()
         }
-        .opacity(0.55)
+        .opacity(0.78)
     }
 
     var pillContent: some View {
@@ -271,7 +271,7 @@ struct PillView: View {
             leadingIndicator
             Text(label)
                 .font(.system(size: 13, weight: .semibold, design: .rounded))
-                .foregroundColor(.primary)
+                .foregroundColor(PlanetTheme.ink)
                 .lineLimit(2)
             Spacer(minLength: 0)
             queueBadge
@@ -281,10 +281,17 @@ struct PillView: View {
         .background(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .fill(.ultraThinMaterial)
-                .shadow(color: .black.opacity(0.22), radius: 14, x: 0, y: 4)
+                .overlay {
+                    RoundedRectangle(cornerRadius: 20)
+                        .fill(LinearGradient(colors: [PlanetTheme.card.opacity(0.94), PlanetTheme.canvas.opacity(0.87)],
+                                             startPoint: .topLeading, endPoint: .bottomTrailing))
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: 20).strokeBorder(PlanetTheme.edge, lineWidth: 1)
+                }
+                .shadow(color: .black.opacity(0.3), radius: 14, x: 0, y: 4)
         )
         .padding(.horizontal, 7).padding(.vertical, 5)
-        .opacity(0.80)
     }
 
     // MARK: - Activity — что пилюля ДЕЛАЕТ прямо сейчас

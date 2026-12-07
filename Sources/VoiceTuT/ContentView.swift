@@ -4,70 +4,289 @@ import AppKit
 struct ContentView: View {
     var body: some View {
         MainView()
-            .frame(minWidth: 400, idealWidth: 440, minHeight: 520, idealHeight: 640)
+            .frame(minWidth: 650, idealWidth: 900, minHeight: 490, idealHeight: 680)
+            .preferredColorScheme(.dark)
+            .tint(PlanetTheme.accent)
     }
 }
 
-// MARK: - Main screen (after login)
-
 struct MainView: View {
-    @ObservedObject var app = AppState.shared
+    private enum Page: CaseIterable {
+        case dictation, history, vocabulary, settings
 
-    var body: some View {
-        VStack(spacing: 0) {
-            header
-            Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    permSection
-                    Divider()
-                    settingsSection
-                    Divider()
-                    MicrophoneSection()
-                    Divider()
-                    ModelSection()
-                    Divider()
-                    VocabularySection()
-                    Divider()
-                    CandidatesSection()
-                    Divider()
-                    PolishSection()
-                    Divider()
-                    recordSection
-                    Divider()
-                    historySection
-                    Divider()
-                    logSection
-                }
-                .padding(16)
+        var title: String {
+            switch self {
+            case .dictation: "Диктовка"
+            case .history: "История"
+            case .vocabulary: "Словарь"
+            case .settings: "Настройки"
+            }
+        }
+
+        var icon: String {
+            switch self {
+            case .dictation: "mic"
+            case .history: "clock"
+            case .vocabulary: "text.book.closed"
+            case .settings: "gearshape"
             }
         }
     }
 
-    // MARK: - Header
+    @ObservedObject private var app = AppState.shared
+    @ObservedObject private var models = ModelManager.shared
+    @ObservedObject private var pill = Pill.shared.state
+    @State private var page: Page = .dictation
+    @State private var confirmsHistoryClear = false
 
-    var header: some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(app.isRecording ? Color.red : Color.green)
-                .frame(width: 8, height: 8)
-                .animation(.easeInOut(duration: 0.3), value: app.isRecording)
-            Text(app.isRecording ? "Диктую…" : "VoiceTuT")
-                .font(.system(size: 13, weight: .semibold))
-            Spacer()
-            Button("Проверить разрешения") {
-                Task { await app.refreshPermissions(forced: true) }
+    var body: some View {
+        HStack(spacing: 0) {
+            sidebar
+            Rectangle().fill(PlanetTheme.edge).frame(width: 1)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    Text(page.title)
+                        .font(.system(size: 30, weight: .semibold))
+                        .tracking(-0.7)
+                        .accessibilityAddTraits(.isHeader)
+
+                    switch page {
+                    case .dictation:
+                        dashboard
+                    case .history:
+                        historySection.planetCard()
+                    case .vocabulary:
+                        VocabularySection().planetCard()
+                        CandidatesSection().planetCard()
+                    case .settings:
+                        settingsSection.planetCard()
+                        MicrophoneSection().planetCard()
+                        ModelSection().planetCard()
+                        permSection.planetCard()
+                        PolishSection().planetCard()
+                        logSection.planetCard()
+                    }
+                }
+                .padding(24)
+                .frame(maxWidth: 1020)
+                .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.plain).font(.system(size: 10)).foregroundColor(.accentColor)
+            .id(page)
         }
-        .padding(.horizontal, 14).padding(.vertical, 10)
+        .foregroundStyle(PlanetTheme.ink)
+        .background(PlanetTheme.canvas)
+        .sheet(item: $editingEntry) { entry in
+            EditHistorySheet(entry: entry) { editingEntry = nil }
+                .frame(width: 460, height: 320)
+        }
+    }
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 9) {
+                if let icon = PlanetTheme.icon {
+                    Image(nsImage: icon)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 32, height: 32)
+                        .accessibilityHidden(true)
+                }
+                Text("VoiceTuT").font(.system(size: 17, weight: .semibold))
+            }
+            .padding(.horizontal, 8)
+            .padding(.bottom, 13)
+
+            ForEach(Page.allCases, id: \.self) { item in
+                Button { page = item } label: {
+                    Label(item.title, systemImage: item.icon)
+                        .font(.system(size: 13, weight: page == item ? .semibold : .medium))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .foregroundStyle(page == item ? PlanetTheme.accent : PlanetTheme.muted)
+                        .background(page == item ? PlanetTheme.accent.opacity(0.13) : .clear,
+                                    in: RoundedRectangle(cornerRadius: 9))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(page == item ? .isSelected : [])
+            }
+            Spacer()
+        }
+        .padding(12)
+        .padding(.top, 10)
+        .frame(width: 174)
+        .frame(maxHeight: .infinity, alignment: .topLeading)
+        .background(PlanetTheme.sidebar)
+    }
+
+    private var dashboard: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            dictationCard
+            HStack(spacing: 12) {
+                shortcutCard("Распознавание", value: activeEngine, icon: "waveform")
+                shortcutCard("Клавиша диктовки", value: app.hotkeyKey.rawValue, icon: "command")
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Недавние диктовки").font(.system(size: 14, weight: .semibold))
+                    Spacer()
+                    Button("Вся история") { page = .history }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(PlanetTheme.accent)
+                }
+                if let entry = app.history.first {
+                    historyRow(entry)
+                } else {
+                    Text("Здесь появится первая диктовка.")
+                        .foregroundStyle(PlanetTheme.muted)
+                        .font(.callout)
+                }
+            }
+            .planetCard()
+        }
+    }
+
+    private var activeEngine: String {
+        if models.recognitionEngine == .tinyASR && StreamingRecognition.isInstalled { return "TinyASR" }
+        switch models.currentModel {
+        case .small: return "Whisper Small"
+        case .largeV3Turbo: return "Whisper Turbo"
+        case .largeV3: return "Whisper Large"
+        }
+    }
+
+    private var dictationCard: some View {
+        HStack(spacing: 16) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(dictationTitle)
+                    .font(.system(size: 35, weight: .semibold))
+                    .tracking(-1.1)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+                Text(dictationMessage)
+                    .font(.callout)
+                    .foregroundStyle(PlanetTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                if app.micOK {
+                    HoldButton(isDown: app.isRecording,
+                               onPress: { Task { @MainActor in app.startRecording() } },
+                               onRelease: { Task { @MainActor in app.stopRecording() } })
+                        .frame(width: 210, height: 40)
+                        .accessibilityLabel("Удерживай для диктовки")
+                } else {
+                    Button("Выдать доступ к микрофону") {
+                        Task { await app.requestMic() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            ZStack {
+                Circle().fill(PlanetTheme.card.opacity(0.76))
+                Circle().strokeBorder(PlanetTheme.accent.opacity(0.55))
+                dictationSymbol
+                    .foregroundStyle(PlanetTheme.accent)
+            }
+            .frame(width: 76, height: 76)
+            .shadow(color: PlanetTheme.accent.opacity(0.23), radius: 18)
+            .accessibilityHidden(true)
+            .padding(.trailing, 16)
+        }
+        .padding(25)
+        .frame(minHeight: 270)
+        .background {
+            GeometryReader { proxy in
+                ZStack(alignment: .trailing) {
+                    PlanetTheme.canvas
+                    if let illustration = PlanetTheme.illustration {
+                        Image(nsImage: illustration)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: proxy.size.width * 0.79, height: proxy.size.height)
+                            .clipped()
+                    }
+                    LinearGradient(stops: [
+                        .init(color: PlanetTheme.canvas, location: 0),
+                        .init(color: PlanetTheme.canvas.opacity(0.93), location: 0.25),
+                        .init(color: PlanetTheme.canvas.opacity(0.13), location: 0.82)
+                    ], startPoint: .leading, endPoint: .trailing)
+                }
+            }
+            .accessibilityHidden(true)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 19))
+        .overlay {
+            RoundedRectangle(cornerRadius: 19).strokeBorder(PlanetTheme.edge, lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private var dictationTitle: String {
+        if !app.micOK { return "Нужен микрофон" }
+        if app.isRecording { return "Идёт запись" }
+        switch pill.phase {
+        case .transcribing: return "Распознаём речь"
+        case .done: return "Диктовка готова"
+        case .error: return "Не удалось распознать"
+        default: return "Готов к диктовке"
+        }
+    }
+
+    private var dictationMessage: String {
+        if !app.micOK { return "Разреши VoiceTuT использовать микрофон для диктовки." }
+        switch pill.phase {
+        case .recording(let seconds): return "Запись · \(seconds) с"
+        case .error(let message): return message
+        default: return "Удерживай \(app.hotkeyKey.rawValue), пока говоришь."
+        }
+    }
+
+    @ViewBuilder private var dictationSymbol: some View {
+        if app.isRecording {
+            Image(systemName: "mic.fill").font(.system(size: 26, weight: .semibold))
+                .symbolEffect(.pulse, isActive: true)
+        } else if pill.phase == .transcribing {
+            ProgressView().controlSize(.large)
+        } else {
+            Image(systemName: "mic").font(.system(size: 26, weight: .semibold))
+        }
+    }
+
+    private func shortcutCard(_ label: String, value: String, icon: String) -> some View {
+        Button { page = .settings } label: {
+            HStack(spacing: 10) {
+                Image(systemName: icon)
+                    .foregroundStyle(PlanetTheme.accent)
+                    .frame(width: 30, height: 30)
+                    .background(PlanetTheme.accent.opacity(0.13), in: RoundedRectangle(cornerRadius: 8))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(label).font(.caption).foregroundStyle(PlanetTheme.muted)
+                    Text(value).font(.callout.weight(.semibold))
+                }
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(PlanetTheme.muted)
+            }
+            .planetCard()
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - Permissions
 
     var permSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Разрешения").font(.system(size: 12, weight: .semibold))
+            HStack {
+                Text("Разрешения").font(.system(size: 14, weight: .semibold))
+                Spacer()
+                Button("Проверить разрешения") {
+                    Task { await app.refreshPermissions(forced: true) }
+                }
+                .controlSize(.small)
+            }
 
             HStack(spacing: 28) {
                 badge("Микрофон", ok: app.micOK)
@@ -86,7 +305,7 @@ struct MainView: View {
                 VStack(alignment: .leading, spacing: 5) {
                     Text("Accessibility нужен для вставки текста в другие приложения.")
                         .font(.system(size: 10, weight: .semibold)).foregroundColor(.orange)
-                    Text("Настройки → Конфиденциальность → Универсальный доступ → + → Voice2")
+                    Text("Настройки → Конфиденциальность → Универсальный доступ → + → VoiceTuT")
                         .font(.system(size: 10)).foregroundColor(.secondary)
                     Button("Открыть настройки") { app.openAccessibility() }
                         .buttonStyle(.borderedProminent).controlSize(.mini)
@@ -96,7 +315,7 @@ struct MainView: View {
 
             if !app.hotkeyOK {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Настройки → Конфиденциальность → Мониторинг ввода → + → Voice2")
+                    Text("Настройки → Конфиденциальность → Мониторинг ввода → + → VoiceTuT")
                         .font(.system(size: 10)).foregroundColor(.secondary)
                     HStack(spacing: 8) {
                         Button("Открыть настройки") { app.openInputMonitoring() }
@@ -151,25 +370,6 @@ struct MainView: View {
         }
     }
 
-    // MARK: - Record section
-
-    var recordSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Диктовка").font(.system(size: 12, weight: .semibold))
-
-            HoldButton(isDown: app.isRecording,
-                       onPress: { Task { @MainActor in app.startRecording() } },
-                       onRelease: { Task { @MainActor in app.stopRecording() } })
-                .frame(height: 40)
-
-            Text("Или удерживай \(app.hotkeyKey.rawValue) · двойной тап = hands-free")
-                .font(.system(size: 10)).foregroundColor(.secondary)
-
-            Text("Текст вставляется в последнее активное приложение через Cmd+V")
-                .font(.system(size: 10)).foregroundColor(.secondary)
-        }
-    }
-
     // MARK: - History section
 
     @State private var copiedHistoryID: UUID? = nil
@@ -186,33 +386,30 @@ struct MainView: View {
                         .transition(.opacity)
                 }
                 if !app.history.isEmpty {
-                    Button("Очистить") { app.clearHistory() }
+                    Button("Очистить") { confirmsHistoryClear = true }
                         .buttonStyle(.plain).font(.system(size: 10)).foregroundColor(.secondary)
                 }
             }
             .animation(.easeInOut(duration: 0.2), value: copiedHistoryID)
+            .confirmationDialog("Очистить историю диктовок?", isPresented: $confirmsHistoryClear) {
+                Button("Очистить историю", role: .destructive) { app.clearHistory() }
+            }
 
             if app.history.isEmpty {
                 Text("После первой диктовки распознанный текст появится здесь. Клик = копировать.")
                     .font(.system(size: 10)).foregroundColor(.secondary)
                     .padding(.vertical, 6)
             } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 4) {
-                        ForEach(app.history) { entry in
-                            historyRow(entry)
-                        }
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    ForEach(app.history) { entry in
+                        historyRow(entry)
                     }
-                    .padding(4)
                 }
-                .frame(height: 120)
-                .background(Color.black.opacity(0.04))
-                .cornerRadius(5)
             }
         }
     }
 
-    func historyRow(_ entry: HistoryEntry) -> some View {
+    private func historyRow(_ entry: HistoryEntry) -> some View {
         let isCopied = copiedHistoryID == entry.id
         let timeStr = DateFormatter.localizedString(from: entry.timestamp, dateStyle: .none, timeStyle: .short)
         return HStack(alignment: .top, spacing: 6) {
@@ -223,16 +420,10 @@ struct MainView: View {
             Text(entry.text)
                 .font(.system(size: 11))
                 .foregroundColor(isCopied ? .accentColor : .primary)
-                .lineLimit(2)
+                .lineLimit(page == .dictation ? 3 : nil)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
-                .onTapGesture {
-                    app.copyHistory(entry)
-                    copiedHistoryID = entry.id
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                        if copiedHistoryID == entry.id { copiedHistoryID = nil }
-                    }
-                }
+                .onTapGesture { copyHistoryRow(entry) }
             Button(action: { editingEntry = entry }) {
                 Image(systemName: "pencil")
                     .font(.system(size: 10))
@@ -240,15 +431,25 @@ struct MainView: View {
             }
             .buttonStyle(.plain)
             .help("Исправить и обучить словарь")
-            Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
-                .font(.system(size: 10))
-                .foregroundColor(isCopied ? .green : .secondary)
+            Button {
+                copyHistoryRow(entry)
+            } label: {
+                Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 12))
+                    .foregroundColor(isCopied ? .green : .secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isCopied ? "Скопировано" : "Скопировать диктовку")
         }
         .padding(.vertical, 3)
         .padding(.horizontal, 4)
-        .sheet(item: $editingEntry) { entry in
-            EditHistorySheet(entry: entry) { editingEntry = nil }
-                .frame(width: 460, height: 320)
+    }
+
+    private func copyHistoryRow(_ entry: HistoryEntry) {
+        app.copyHistory(entry)
+        copiedHistoryID = entry.id
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            if copiedHistoryID == entry.id { copiedHistoryID = nil }
         }
     }
 
@@ -259,7 +460,7 @@ struct MainView: View {
     var logSection: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Text("Лог").font(.system(size: 12, weight: .semibold))
+                Text("Журнал событий").font(.system(size: 12, weight: .semibold))
                 Spacer()
                 if copiedID != nil {
                     Text("скопировано ✓")
@@ -331,14 +532,16 @@ final class HoldView: NSView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func draw(_ dirtyRect: NSRect) {
-        let bg: NSColor = isDown ? .systemRed : .controlAccentColor
+        let bg = isDown
+            ? NSColor(srgbRed: 0.94, green: 0.68, blue: 0.89, alpha: 1)
+            : NSColor(srgbRed: 0.83, green: 0.75, blue: 1, alpha: 1)
         bg.setFill()
         NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
 
-        let title = isDown ? "● Отпусти для остановки" : "🎙  Зажми и говори"
+        let title = isDown ? "Отпусти для остановки" : "Зажми и говори"
         let attrs: [NSAttributedString.Key: Any] = [
-            .foregroundColor: NSColor.white,
-            .font: NSFont.systemFont(ofSize: 13, weight: .medium),
+            .foregroundColor: NSColor(srgbRed: 0.10, green: 0.07, blue: 0.17, alpha: 1),
+            .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
         ]
         let sz = (title as NSString).size(withAttributes: attrs)
         let pt = NSPoint(x: (bounds.width - sz.width) / 2,

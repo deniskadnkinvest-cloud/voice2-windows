@@ -36,6 +36,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN"                          "$APP/Contents/MacOS/VoiceTuT"
 cp "Sources/VoiceTuT/Info.plist"   "$APP/Contents/Info.plist"
+cp -X Resources/macOS/VoiceTuT.icns Resources/macOS/VoiceTuT-Planet.jpg "$APP/Contents/Resources/"
 
 # whisper-cli обязателен (он сам по себе ~3 MB, линкуется только на системные фреймворки).
 if [ -f "$WHISPER_SRC" ]; then

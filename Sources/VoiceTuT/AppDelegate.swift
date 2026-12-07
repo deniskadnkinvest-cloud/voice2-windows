@@ -4,6 +4,7 @@ import SwiftUI
 
 @MainActor
 class AppDelegate: NSObject, NSApplicationDelegate {
+    let updates = AppUpdates(installed: BuildInfo.version)
     private var mainWindow: NSWindow?
     private var statusItem: NSStatusItem?
     private var recordingObserver: AnyCancellable?
@@ -15,6 +16,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         _ = Pill.shared
 
         installStatusItem()
+        updates.start()
 
         recordingObserver = AppState.shared.$isRecording
             .receive(on: RunLoop.main)
@@ -103,6 +105,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func checkForUpdates() {
+        let app = AppState.shared
+        if !app.isRecording && app.inFlightCount == 0 {
+            showWindow()
+        }
+        updates.checkManually()
+    }
+
     @objc func showWindow() {
         if let w = mainWindow {
             NSApp.activate(ignoringOtherApps: true)
@@ -111,7 +121,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        let ctrl = NSHostingController(rootView: ContentView())
+        let ctrl = NSHostingController(rootView: ContentView(updates: updates))
         ctrl.view.frame = NSRect(x: 0, y: 0, width: 900, height: 680)
 
         // Обычный NSWindow, НЕ NSPanel: у панелей особая семантика показа,

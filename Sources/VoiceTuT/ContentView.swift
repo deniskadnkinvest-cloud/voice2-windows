@@ -2,8 +2,21 @@ import SwiftUI
 import AppKit
 
 struct ContentView: View {
+    @ObservedObject var updates: AppUpdates
+    @ObservedObject private var app = AppState.shared
+
     var body: some View {
+        let notice = app.isRecording || app.inFlightCount > 0 ? nil : updates.notice
         MainView()
+            .disabled(notice != nil)
+            .accessibilityHidden(notice != nil)
+            .blur(radius: notice == nil ? 0 : 4)
+            .overlay {
+                if let notice {
+                    Color.black.opacity(0.42)
+                    UpdateNoticeView(notice: notice, dismiss: updates.dismiss)
+                }
+            }
             .frame(minWidth: 650, idealWidth: 900, minHeight: 490, idealHeight: 680)
             .preferredColorScheme(.dark)
             .tint(PlanetTheme.accent)

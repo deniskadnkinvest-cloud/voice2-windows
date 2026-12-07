@@ -20,6 +20,11 @@ struct VoiceTuTApp: App {
                         ])
                     }
                 }
+                CommandGroup(after: .appInfo) {
+                    Button("Проверить обновления…") {
+                        delegate.checkForUpdates()
+                    }
+                }
             }
     }
 }

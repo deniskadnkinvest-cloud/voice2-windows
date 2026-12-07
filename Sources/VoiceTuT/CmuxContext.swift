@@ -7,6 +7,13 @@ enum CmuxContext {
     private static let termLimit = 512
     private static let executable = URL(fileURLWithPath: "/Applications/cmux.app/Contents/Resources/bin/cmux")
     private static let candidate = try! NSRegularExpression(pattern: #"(?<![\p{L}\p{N}_./@-])[A-Za-z][A-Za-z0-9]{2,31}(?![\p{L}\p{N}_/@-])"#)
+    private static let readableDomain = try! NSRegularExpression(
+        pattern: #"(?<![\p{L}\p{N}_./@-])inbox\.eu(?![\p{L}\p{N}_./@-])"#, options: .caseInsensitive
+    )
+    private static let qwenName = try! NSRegularExpression(
+        pattern: #"(?i)(?<![\p{L}\p{N}_./@-])qwen[ \t]*[0-9](?![\p{L}\p{N}_/@-]|\.[0-9])"#
+    )
+    private static let qwenVersion = try! NSRegularExpression(pattern: #"(?i)^qwen[ \t]*([0-9])$"#)
     private static let titlePhrase = try! NSRegularExpression(
         pattern: #"(?<![\p{L}\p{N}_./@-])(?:[A-Z][A-Za-z0-9]{1,31}[ \t]+){1,2}[A-Z][A-Za-z0-9]{1,31}(?![\p{L}\p{N}_/@-])"#
     )
@@ -23,6 +30,7 @@ enum CmuxContext {
         "neokens": ("Neokens", ["неокин", "неокен", "неокенс", "neokin"]),
         "openrouter": ("OpenRouter", ["опен роутер", "оупен роутер", "опен рутер"]),
         "speakingclub": ("Speaking Club", ["спикинг клаб", "спикинг клуб"]),
+        "inbox.eu": ("inbox.eu", ["инбокс EU", "инбокс еу", "инбокс ю", "инбокс и ю"]),
         "miniapp": ("Mini App", ["миниап", "миниапп", "мини апп"]),
         "qurylys": ("Qurylys", ["курылыс", "курылис", "құрылыс"]),
         "tribute": ("Tribute", ["трибют", "трибьют", "трибут"]),
@@ -185,7 +193,13 @@ enum CmuxContext {
             else { return nil }
             return term
         }
-        return phrases + words
+        let domains = readableDomain.matches(in: text, range: range).compactMap { match in
+            Range(match.range, in: text).map { String(text[$0]) }
+        }
+        let modelNames = qwenName.matches(in: text, range: range).compactMap { match in
+            Range(match.range, in: text).map { String(text[$0]) }
+        }
+        return domains + modelNames + phrases + words
     }
 
     static func apply(_ terms: [String], to transcript: String, learned: [Correction] = []) -> String {
@@ -211,13 +225,20 @@ enum CmuxContext {
         var namesByInitial: [Character: [String: Set<String>]] = [:]
         for term in terms {
             let known = contextualAliases[compact(term)]
-            let canonical = known?.canonical ?? term
+            let range = NSRange(term.startIndex..., in: term)
+            let version = qwenVersion.firstMatch(in: term, range: range)
+                .flatMap { Range($0.range(at: 1), in: term) }.map { String(term[$0]) }
+            let canonical = known?.canonical ?? version.map { "Qwen\($0)" } ?? term
             let key = sound(term)
             if key.count >= 4 { spellings[key, default: []].insert(canonical) }
             if term.allSatisfy({ $0.isASCII && $0.isLetter }), key.count >= 5, let initial = key.first {
                 namesByInitial[initial, default: [:]][key, default: []].insert(canonical)
             }
-            for alias in known?.aliases ?? [] {
+            var aliases = known?.aliases ?? []
+            if let version {
+                aliases += ["qn\(version)", "квен \(version)", "куэн \(version)", "кьювен \(version)"]
+            }
+            for alias in aliases {
                 let key = sound(alias)
                 spellings[key, default: []].insert(canonical)
                 if !hasCyrillic(alias) { latinAliases.insert(compact(alias)) }

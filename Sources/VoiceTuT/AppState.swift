@@ -378,11 +378,11 @@ final class AppState: ObservableObject {
     /// при таймауте она продолжает работу в фоне (полировка дотянется и обновит
     /// историю). Гонщики — неструктурированные Task, поэтому функция возвращается
     /// сразу, как только сработал первый (а не дожидается обоих, как у TaskGroup).
-    nonisolated private func awaitWithinDeadline(
-        _ task: Task<Polisher.Result, Never>, seconds: Double
-    ) async -> Polisher.Result? {
+    nonisolated private func awaitWithinDeadline<Result: Sendable>(
+        _ task: Task<Result, Never>, seconds: Double
+    ) async -> Result? {
         let gate = ResumeOnce()
-        return await withCheckedContinuation { (cont: CheckedContinuation<Polisher.Result?, Never>) in
+        return await withCheckedContinuation { (cont: CheckedContinuation<Result?, Never>) in
             // Наблюдатель: дождаться полировки.
             Task {
                 let r = await task.value
@@ -404,7 +404,13 @@ final class AppState: ObservableObject {
 
     @MainActor @discardableResult
     private func finishJob(text: String, recognized: String, gen: Int, candidates: [Polisher.Candidate]) async -> FinishedDictation? {
-        let context = await contextTask?.value
+        let context: WindowContext.Capture?
+        if let contextTask {
+            context = await awaitWithinDeadline(contextTask, seconds: 1.2) ?? nil
+            if context == nil { contextTask.cancel() }
+        } else {
+            context = nil
+        }
         guard !Task.isCancelled else { return nil }
         var terms: [String] = []
         var canPaste = true
@@ -414,7 +420,8 @@ final class AppState: ObservableObject {
                 canPaste = matches && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
                 if canPaste {
                     terms = context.terms
-                    let source = context.lineCount.map { "cmux · \($0) строк · " } ?? ""
+                    let source = context.lineCount.map { "cmux · \($0) строк · " }
+                        ?? (context.imageWindowTitle == nil ? "" : "Chrome · видимый текст · ")
                     log("Контекст окна · \(source)\(terms.count) терминов")
                     diagnostics.notice("Context read: \(context.lineCount ?? 0, privacy: .public) lines, \(terms.count, privacy: .public) terms")
                 }
@@ -466,7 +473,7 @@ final class AppState: ObservableObject {
             self.log("💾 Фоновая запись готова, добавлена в историю (новая запись активна — не вставляем)")
         }
         guard !Task.isCancelled else { return nil }
-        if entryID != nil, !terms.isEmpty {
+        if entryID != nil, !terms.isEmpty, context?.imageWindowTitle == nil {
             let observations = recognized == text ? result.observations
                 : CmuxContext.resolve(terms, in: recognized, learned: savedAliases).observations
             let learned = Vocabulary.shared.observeContext(observations)

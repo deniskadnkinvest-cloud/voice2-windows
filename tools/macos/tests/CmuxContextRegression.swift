@@ -117,6 +117,14 @@ struct CmuxContextRegression {
         let missingLetter = CmuxContext.resolve(["Gemini"], in: "Проверим Gmini.")
         precondition(missingLetter.text == "Проверим Gemini." && missingLetter.observations.isEmpty)
         precondition(CmuxContext.apply(["Codex"], to: "Проверим Codec для аудио.") == "Проверим Codec для аудио.")
+        let browserTerms = CmuxContext.terms(in: "Домашняя генерация на Qwen4. Роскомнадзор с inbox.eu, тест на RTX 3080.")
+        let browserVoice = "Что касается QN4? Роскомнадзор с инбокс EU. Бэчмарк на RTX 3080."
+        precondition(CmuxContext.apply(browserTerms, to: browserVoice) ==
+                     "Что касается Qwen4? Роскомнадзор с inbox.eu. Бэчмарк на RTX 3080.")
+        precondition(CmuxContext.apply(CmuxContext.terms(in: "модель qwen 4"), to: "Что касается QN4?") ==
+                     "Что касается Qwen4?")
+        precondition(CmuxContext.apply(["Qwen3"], to: "Что касается QN4?") == "Что касается QN4?")
+        precondition(CmuxContext.apply(browserTerms, to: "Путь /opt/QN4/bin.") == "Путь /opt/QN4/bin.")
         print("cmux context window, mixed-script correction and ambiguity guards passed.")
     }
 }

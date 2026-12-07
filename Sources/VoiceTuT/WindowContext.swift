@@ -1,4 +1,5 @@
 import ApplicationServices
+import Carbon
 import Foundation
 
 enum WindowContext {
@@ -8,13 +9,20 @@ enum WindowContext {
         let terms: [String]
         let lineCount: Int?
         let terminal: CmuxContext.Target?
+        let imageWindowTitle: String?
+        fileprivate let browserTab: AXUIElement?
         // AX elements are references to a specific remote UI element.
         fileprivate let window: AXUIElement?
 
         func matchesFocusedWindow(processID: pid_t) -> Bool {
             guard let window else { return terminal != nil }
             guard let focused = WindowContext.focusedWindow(processID: processID) else { return false }
-            return CFEqual(window, focused)
+            guard CFEqual(window, focused) else { return false }
+            if let imageWindowTitle, let browserTab {
+                return WindowContext.allowsChromeCapture(processID: processID)
+                    && WindowContext.matchesBrowserTab(browserTab, in: focused, title: imageWindowTitle)
+            }
+            return true
         }
 
         func matchesDestination(processID: pid_t) async -> Bool {
@@ -29,12 +37,18 @@ enum WindowContext {
     }
 
     static func capture(processID: pid_t, bundleIdentifier: String?) async -> Capture? {
-        await withCheckedContinuation { continuation in
+        if bundleIdentifier == ChromeWindowContext.bundleIdentifier,
+           UserDefaults.standard.bool(forKey: ChromeWindowContext.preferenceKey),
+           let visual = await readChromeWindow(processID: processID) {
+            return visual
+        }
+        guard !Task.isCancelled else { return nil }
+        return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 if bundleIdentifier == CmuxContext.bundleIdentifier {
                     let window = focusedWindow(processID: processID)
                     let capture = CmuxContext.capture().map {
-                        Capture(terms: $0.terms, lineCount: $0.lineCount, terminal: $0.target, window: window)
+                        Capture(terms: $0.terms, lineCount: $0.lineCount, terminal: $0.target, imageWindowTitle: nil, browserTab: nil, window: window)
                     }
                     continuation.resume(returning: capture)
                 } else {
@@ -42,6 +56,78 @@ enum WindowContext {
                 }
             }
         }
+    }
+
+    private static func attribute(_ name: String, of element: AXUIElement) -> CFTypeRef? {
+        AXUIElementSetMessagingTimeout(element, 0.075)
+        var value: CFTypeRef?
+        return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
+    }
+
+    private static func selectedBrowserTab(in window: AXUIElement) -> AXUIElement? {
+        let deadline = DispatchTime.now() + .milliseconds(150)
+        var pending = [window]
+        var index = 0
+        while index < pending.count, index < 32, DispatchTime.now() < deadline {
+            let element = pending[index]
+            index += 1
+            switch attribute(kAXRoleAttribute, of: element) as? String {
+            case kAXTabGroupRole:
+                let tabs = attribute(kAXChildrenAttribute, of: element) as? [AXUIElement] ?? []
+                return tabs.prefix(80).first {
+                    DispatchTime.now() < deadline
+                        && attribute(kAXRoleAttribute, of: $0) as? String == kAXRadioButtonRole
+                        && (attribute(kAXValueAttribute, of: $0) as? Bool == true)
+                }
+            case kAXWindowRole, kAXGroupRole, "AXSplitGroup":
+                let children = attribute(kAXChildrenAttribute, of: element) as? [AXUIElement] ?? []
+                pending.append(contentsOf: children.prefix(24))
+            default:
+                continue
+            }
+        }
+        return nil
+    }
+
+    private static func matchesBrowserTab(_ tab: AXUIElement, in window: AXUIElement, title: String) -> Bool {
+        guard attribute(kAXTitleAttribute, of: window) as? String == title,
+              let selected = selectedBrowserTab(in: window) else { return false }
+        return CFEqual(tab, selected)
+    }
+
+    private static func allowsChromeCapture(processID: pid_t) -> Bool {
+        guard !IsSecureEventInputEnabled() else { return false }
+        let app = AXUIElementCreateApplication(processID)
+        guard let value = attribute(kAXFocusedUIElementAttribute, of: app),
+              CFGetTypeID(value) == AXUIElementGetTypeID() else { return true }
+        let focused = value as! AXUIElement
+        return attribute("AXProtectedContent", of: focused) as? Bool != true
+            && attribute(kAXSubroleAttribute, of: focused) as? String != "AXSecureTextField"
+    }
+
+    private static func readChromeWindow(processID: pid_t) async -> Capture? {
+        guard CGPreflightScreenCaptureAccess(), AXIsProcessTrusted(), allowsChromeCapture(processID: processID),
+              let window = focusedWindow(processID: processID),
+              let tab = selectedBrowserTab(in: window),
+              let title = attribute(kAXTitleAttribute, of: window) as? String,
+              !title.isEmpty, !title.localizedCaseInsensitiveContains("incognito"),
+              !title.localizedCaseInsensitiveContains("инкогнито"),
+              let rawPosition = attribute(kAXPositionAttribute, of: window),
+              let rawSize = attribute(kAXSizeAttribute, of: window),
+              CFGetTypeID(rawPosition) == AXValueGetTypeID(), CFGetTypeID(rawSize) == AXValueGetTypeID()
+        else { return nil }
+        var position = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(rawPosition as! AXValue, .cgPoint, &position),
+              AXValueGetValue(rawSize as! AXValue, .cgSize, &size),
+              size.width > 0, size.height > 0 else { return nil }
+        let terms = await ChromeWindowContext.readTerms(processID: processID, frame: CGRect(origin: position, size: size)) {
+            guard allowsChromeCapture(processID: processID),
+                  let current = focusedWindow(processID: processID), CFEqual(window, current) else { return false }
+            return matchesBrowserTab(tab, in: current, title: title)
+        }
+        guard !terms.isEmpty, !Task.isCancelled else { return nil }
+        return Capture(terms: terms, lineCount: nil, terminal: nil, imageWindowTitle: title, browserTab: tab, window: window)
     }
 
     private static func focusedWindow(processID: pid_t) -> AXUIElement? {
@@ -139,6 +225,6 @@ enum WindowContext {
               !visibleText.isEmpty else { return nil }
 
         let text = visibleText.reversed().joined(separator: "\n")
-        return Capture(terms: CmuxContext.terms(in: text), lineCount: nil, terminal: nil, window: window)
+        return Capture(terms: CmuxContext.terms(in: text), lineCount: nil, terminal: nil, imageWindowTitle: nil, browserTab: nil, window: window)
     }
 }

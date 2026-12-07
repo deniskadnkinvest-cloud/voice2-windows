@@ -51,7 +51,7 @@ struct CmuxContextRegression {
         precondition(CmuxContext.apply([], to: dictatedTools) == dictatedTools)
         precondition(CmuxContext.apply(tools, to: "I wrote a play. Ask about the codex.") ==
                      "I wrote a play. Ask about the codex.")
-        let ordinaryWords = "Обсудим статьи уголовного кодекса. В порту работает докер."
+        let ordinaryWords = "Обсудим статьи уголовного кодекса. В порту работает докер. Контейнер. Докер разгружал судно."
         precondition(CmuxContext.apply(tools, to: ordinaryWords) == ordinaryWords)
         let command = "Запусти docker compose и проверь /opt/docker/config и /usr/bin/playwrite."
         precondition(CmuxContext.apply(tools, to: command) == command)

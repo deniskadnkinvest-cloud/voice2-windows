@@ -228,9 +228,17 @@ enum CmuxContext {
                     || (after.first == "." && after.dropFirst().first?.isLetter == true) { continue }
                 let cyrillic = hasCyrillic(spoken)
                 if cyrillic && (canonical == "Codex" || canonical == "Docker") {
-                    let previous = start > 0 ? original.substring(with: matches[start - 1].range).lowercased() : ""
-                    let next = index + 1 < matches.count
-                        ? original.substring(with: matches[index + 1].range).lowercased() : ""
+                    func neighbour(at position: Int) -> String? {
+                        guard matches.indices.contains(position) else { return nil }
+                        let other = matches[position].range
+                        let gapStart = position < start ? NSMaxRange(other) : NSMaxRange(span)
+                        let gapEnd = position < start ? span.location : other.location
+                        let gap = original.substring(with: NSRange(location: gapStart, length: gapEnd - gapStart))
+                        guard gap.unicodeScalars.allSatisfy(CharacterSet.whitespaces.contains) else { return nil }
+                        return original.substring(with: other).lowercased()
+                    }
+                    let previous = neighbour(at: start - 1) ?? ""
+                    let next = neighbour(at: index + 1) ?? ""
                     if canonical == "Codex" {
                         guard ["задач", "задачам", "задачи", "docker"].contains(previous)
                                 || ["docker", "докер"].contains(next) else { continue }

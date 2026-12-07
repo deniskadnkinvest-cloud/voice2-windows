@@ -34,10 +34,11 @@ final class Vocabulary: ObservableObject {
     }
 
     private static let productTerms: [(String, String)] = [
-        ("войс тут", "VoiceTuT"), ("войстут", "VoiceTuT"), ("воистут", "VoiceTuT"),
-        ("виспер", "Whisper"), ("уиспер", "Whisper"),
+        ("войс тут", "VoiceTuT"), ("войстут", "VoiceTuT"), ("воистут", "VoiceTuT"), ("VoiceTuT", "VoiceTuT"),
+        ("виспер", "Whisper"), ("уиспер", "Whisper"), ("Whisper", "Whisper"),
         ("тайни аср", "TinyASR"), ("тини аср", "TinyASR"),
-        ("тайниаср", "TinyASR"), ("тиниаср", "TinyASR")
+        ("тайниаср", "TinyASR"), ("тиниаср", "TinyASR"),
+        ("тени ACR", "TinyASR"), ("тини ACR", "TinyASR"), ("tinyACR", "TinyASR"), ("TinyASR", "TinyASR")
     ]
 
     private let storageKey = "v2.vocabulary"

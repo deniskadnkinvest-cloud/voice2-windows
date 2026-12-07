@@ -4,6 +4,8 @@ import Foundation
 enum CmuxContext {
     static let bundleIdentifier = "com.cmuxterm.app"
     static let preferenceKey = "v2.recognition.cmuxContext"
+    private static let lineLimit = 120
+    private static let termLimit = 64
     private static let executable = URL(fileURLWithPath: "/Applications/cmux.app/Contents/Resources/bin/cmux")
     private static let candidate = try! NSRegularExpression(pattern: #"(?<![\p{L}\p{N}_./@-])[A-Za-z][A-Za-z0-9]{2,31}(?![\p{L}\p{N}_/@-])"#)
     private static let contextualAliases: [String: (canonical: String, aliases: [String])] = [
@@ -12,6 +14,15 @@ enum CmuxContext {
         "github": ("GitHub", ["гитхаб", "гит хаб"]),
         "qurylys": ("Qurylys", ["курылыс", "курылис", "құрылыс"])
     ]
+    private static let insertInTerminal = try! NSRegularExpression(
+        pattern: #"(?<![\p{L}\p{N}])(вставить\s+)всему(?=\s+и\s)"#, options: .caseInsensitive
+    )
+    private static let throughTerminal = try! NSRegularExpression(
+        pattern: #"(?<![\p{L}\p{N}])(через\s+)CMO(?![\p{L}\p{N}])"#, options: .caseInsensitive
+    )
+    private static let terminalMention = try! NSRegularExpression(
+        pattern: #"(?<![\p{L}\p{N}])cmux(?![\p{L}\p{N}])"#, options: .caseInsensitive
+    )
     private static let word = try! NSRegularExpression(pattern: #"[\p{L}\p{M}\p{N}]+"#)
 
     private struct Focus: Decodable {
@@ -43,7 +54,7 @@ enum CmuxContext {
               focus.surface_type == "terminal",
               let screenData = run([
                 "--json", "read-screen", "--window", focus.window_ref,
-                "--workspace", focus.workspace_ref, "--surface", focus.surface_ref, "--lines", "30"
+                "--workspace", focus.workspace_ref, "--surface", focus.surface_ref, "--lines", String(lineLimit)
               ]),
               let screen = try? decoder.decode(Screen.self, from: screenData)
         else { return [] }
@@ -99,7 +110,7 @@ enum CmuxContext {
     static func terms(in screen: String) -> [String] {
         var terms: [String] = []
         var seen = Set<String>()
-        for line in screen.split(whereSeparator: \.isNewline).reversed() {
+        for line in screen.split(whereSeparator: \.isNewline).suffix(lineLimit).reversed() {
             let text = String(line)
             for match in candidate.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
                 guard let range = Range(match.range, in: text) else { continue }
@@ -111,14 +122,25 @@ enum CmuxContext {
                 guard isMarked || uppercase.count >= 2 || isTitleCase || contextualAliases[term.lowercased()] != nil
                 else { continue }
                 if seen.insert(term.lowercased()).inserted { terms.append(term) }
-                if terms.count == 32 { return terms }
+                if terms.count == termLimit { return terms }
             }
         }
         return terms
     }
 
-    static func apply(_ terms: [String], to text: String) -> String {
-        guard !terms.isEmpty else { return text }
+    static func apply(_ terms: [String], to transcript: String) -> String {
+        guard !terms.isEmpty else { return transcript }
+        var text = transcript
+        if terms.contains(where: { $0.lowercased() == "cmux" }) {
+            text = insertInTerminal.stringByReplacingMatches(
+                in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "$1в cmux"
+            )
+            let range = NSRange(text.startIndex..., in: text)
+            if terminalMention.firstMatch(in: text, range: range) != nil,
+               !terms.contains(where: { $0.uppercased() == "CMO" }) {
+                text = throughTerminal.stringByReplacingMatches(in: text, range: range, withTemplate: "$1cmux")
+            }
+        }
         var spellings: [String: Set<String>] = [:]
         for term in terms {
             let known = contextualAliases[term.lowercased()]

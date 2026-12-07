@@ -263,6 +263,9 @@ final class AppState: ObservableObject {
             }
 
             let termsFromPanel = await contextTerms?.value ?? []
+            if contextTerms != nil {
+                await MainActor.run { self.log("Контекст cmux · \(termsFromPanel.count) терминов") }
+            }
             let fastText = CmuxContext.apply(termsFromPanel, to: baseText)
             if fastText != baseText {
                 await MainActor.run { self.log("Написание уточнено по контексту cmux") }

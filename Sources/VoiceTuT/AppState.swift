@@ -38,6 +38,7 @@ final class AppState: ObservableObject {
 
     private let recorder = Recorder()
     private let hotkey   = Hotkey()
+    private var contextTerms: Task<[String], Never>?
     private var timer: Timer?
     private var seconds = 0
 
@@ -155,6 +156,12 @@ final class AppState: ObservableObject {
             log("❌ Не удалось запустить запись")
             return
         }
+        if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == CmuxContext.bundleIdentifier,
+           UserDefaults.standard.bool(forKey: CmuxContext.preferenceKey) {
+            contextTerms = Task { await CmuxContext.capture() }
+        } else {
+            contextTerms = nil
+        }
         log("🎙 Источник: \(devLabel)")
 
         isRecording = true
@@ -192,6 +199,9 @@ final class AppState: ObservableObject {
             Pill.shared.hide()
             return
         }
+
+        let contextTerms = self.contextTerms
+        self.contextTerms = nil
 
         log("⏸ Остановлено, получаю текст…")
         Pill.shared.showTranscribing()
@@ -236,12 +246,13 @@ final class AppState: ObservableObject {
 
             // 2. Алиасы словаря — детерминированно и быстро. Это «быстрый» текст,
             //    который можно вставить немедленно, не дожидаясь облака.
-            var fast: String? = nil
-            if let txt = raw {
-                fast = await MainActor.run { Vocabulary.shared.applyAliases(to: txt) }
+            let baseText: String?
+            if let raw {
+                baseText = await MainActor.run { Vocabulary.shared.applyAliases(to: raw) }
+            } else {
+                baseText = nil
             }
-            guard let fastText = fast,
-                  !fastText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            guard let baseText, !baseText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 await MainActor.run {
                     self.inFlightCount = max(0, self.inFlightCount - 1)
                     Pill.shared.setQueueCount(self.inFlightCount)
@@ -251,8 +262,14 @@ final class AppState: ObservableObject {
                 return
             }
 
-            // 3. Нужна ли полировка?
-            let reason = self.polishDecisionReason(text: fastText, settings: polishSettings, skip: skipPolish)
+            let termsFromPanel = await contextTerms?.value ?? []
+            let fastText = CmuxContext.apply(termsFromPanel, to: baseText)
+            if fastText != baseText {
+                await MainActor.run { self.log("Написание уточнено по контексту cmux") }
+            }
+
+            // Context from the terminal stays local, even when polishing is enabled.
+            let reason = self.polishDecisionReason(text: baseText, settings: polishSettings, skip: skipPolish)
             await MainActor.run { self.log(reason.0) }
 
             guard reason.1 else {
@@ -268,13 +285,14 @@ final class AppState: ObservableObject {
             //    Это убирает зависания на 20–30 c, когда api.openai.com недоступен.
             await MainActor.run { Pill.shared.setCloudInFlight(true) }
             let polishTask = Task.detached(priority: .userInitiated) {
-                await Polisher.polish(text: fastText, terms: canonicalTerms, settings: polishSettings)
+                await Polisher.polish(text: baseText, terms: canonicalTerms, settings: polishSettings)
             }
 
             if let result = await self.awaitWithinDeadline(polishTask, seconds: self.polishInjectDeadline) {
                 // Облако успело — вставляем отполированный текст.
                 await MainActor.run { Pill.shared.setCloudInFlight(false) }
-                await self.finishJob(text: result.text, gen: gen, target: target, candidates: result.candidates)
+                let polished = CmuxContext.apply(termsFromPanel, to: result.text)
+                await self.finishJob(text: polished, gen: gen, target: target, candidates: result.candidates)
             } else {
                 // Дедлайн вышел — вставляем быстрый текст немедленно.
                 let entryID = await self.finishJob(text: fastText, gen: gen, target: target, candidates: [])
@@ -289,7 +307,7 @@ final class AppState: ObservableObject {
                         for c in result.candidates {
                             Vocabulary.shared.recordCandidate(canonical: c.canonical, raw: c.raw)
                         }
-                        let polished = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let polished = CmuxContext.apply(termsFromPanel, to: result.text).trimmingCharacters(in: .whitespacesAndNewlines)
                         let fastClean = fastText.trimmingCharacters(in: .whitespacesAndNewlines)
                         if let entryID, !polished.isEmpty, polished != fastClean {
                             self.updateHistoryText(id: entryID, to: polished)

@@ -2,6 +2,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+if [[ ${1:-} == --update-installed ]]; then
+    exec bash tools/macos/update-installed.sh
+fi
+
 APP="VoiceTuT.app"
 INST="/Applications/VoiceTuT.app"
 WHISPER_SRC="../voice-now/whisper.cpp/build_static/bin/whisper-cli"

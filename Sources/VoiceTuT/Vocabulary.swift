@@ -33,6 +33,13 @@ final class Vocabulary: ObservableObject {
         didSet { saveCandidates() }
     }
 
+    private static let productTerms: [(String, String)] = [
+        ("войс тут", "VoiceTuT"), ("войстут", "VoiceTuT"), ("воистут", "VoiceTuT"),
+        ("виспер", "Whisper"), ("уиспер", "Whisper"),
+        ("тайни аср", "TinyASR"), ("тини аср", "TinyASR"),
+        ("тайниаср", "TinyASR"), ("тиниаср", "TinyASR")
+    ]
+
     private let storageKey = "v2.vocabulary"
     private let candidatesKey = "v2.vocabulary.candidates"
 
@@ -93,7 +100,7 @@ final class Vocabulary: ObservableObject {
             term.aliases.map { ($0, term.canonical) }
         }.sorted { $0.0.count > $1.0.count }
 
-        for (alias, canonical) in pairs {
+        for (alias, canonical) in pairs + Self.productTerms {
             out = replaceWholeWord(in: out, find: alias, with: canonical)
         }
         return out
@@ -181,7 +188,7 @@ final class Vocabulary: ObservableObject {
         else { return text }
         let range = NSRange(text.startIndex..., in: text)
         return re.stringByReplacingMatches(
-            in: text, options: [], range: range, withTemplate: with
+            in: text, options: [], range: range, withTemplate: NSRegularExpression.escapedTemplate(for: with)
         )
     }
 }

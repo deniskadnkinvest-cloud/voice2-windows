@@ -782,12 +782,13 @@ struct EditHistorySheet: View {
 
 struct ModelSection: View {
     @ObservedObject private var manager = ModelManager.shared
+    @AppStorage(CmuxContext.preferenceKey) private var useCmuxContext = false
     @State private var showOnboarding = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Движок распознавания")
-                .font(.system(size: 12, weight: .semibold))
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Распознавание речи")
+                .font(.system(size: 14, weight: .semibold))
             Picker("Движок распознавания", selection: Binding(
                 get: { manager.recognitionEngine },
                 set: { manager.setRecognitionEngine($0) }
@@ -799,12 +800,14 @@ struct ModelSection: View {
             .pickerStyle(.segmented)
 
             if manager.recognitionEngine == .tinyASR {
-                Text(StreamingRecognition.isInstalled
-                     ? "Распознаёт во время записи. Whisper подхватит запись при сбое."
-                     : "TinyASR не установлен. Диктовка использует Whisper.")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
+                let installed = StreamingRecognition.isInstalled
+                Label(installed ? "TinyASR распознаёт во время записи" : "TinyASR недоступен. Используется Whisper.",
+                      systemImage: installed ? "waveform" : "exclamationmark.triangle")
+                    .font(.system(size: 11))
+                    .foregroundStyle(installed ? Color.secondary : Color.orange)
             }
+
+            Divider()
 
             HStack {
                 Text(manager.recognitionEngine == .tinyASR ? "Запасная модель Whisper" : "Модель Whisper")
@@ -852,7 +855,18 @@ struct ModelSection: View {
                     .font(.system(size: 10))
                     .foregroundColor(.red)
             }
+            Divider()
+            Toggle("Учитывать контекст cmux", isOn: $useCmuxContext)
+                .toggleStyle(.switch)
+                .controlSize(.small)
+            if useCmuxContext {
+                Text("VoiceTuT берёт написание терминов из последних строк активной панели cmux. Текст панели обрабатывается локально.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
         }
+        .padding(12)
+        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
         .sheet(isPresented: $showOnboarding) {
             OnboardingView { showOnboarding = false }
                 .frame(width: 520)

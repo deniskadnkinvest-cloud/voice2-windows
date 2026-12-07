@@ -89,7 +89,7 @@ final class ModelManager: ObservableObject {
     private init() {
         let defaults = UserDefaults.standard
         let preferredEngine = defaults.string(forKey: engineKey).flatMap(RecognitionEngine.init(rawValue:))
-        self.recognitionEngine = preferredEngine ?? (StreamingRecognition.isInstalled ? .tinyASR : .whisper)
+        self.recognitionEngine = preferredEngine ?? .tinyASR
         let saved = defaults.string(forKey: storageKey)
         self.currentModel = saved.flatMap(Model.init(rawValue:)) ?? .small
     }

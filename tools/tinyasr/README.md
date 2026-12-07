@@ -1,7 +1,7 @@
 # TinyASR streaming experiment
 
 Choose TinyASR or Whisper in the speech recognition settings. If no choice has been
-saved yet, VoiceTuT selects TinyASR when all three local helper files are present. The helper receives audio during recording and returns the final
+saved yet, VoiceTuT tries TinyASR first. If the helper is missing, VoiceTuT uses Whisper. The helper receives audio during recording and returns the final
 text when recording stops. A missing, failed, or empty helper result uses Whisper.
 This experiment starts recognition in Russian. It is available on macOS with a local
 helper and does not require a Telegram account.
@@ -24,3 +24,20 @@ out of the application support directory to disable the experiment.
 
 The upstream library and model files carry GPL-3.0-or-later terms. The helper and
 models are set up separately from the VoiceTuT installer.
+
+
+## Update this Mac's existing installation
+
+For a Voice2Dev-signed VoiceTuT installation with the TinyASR helper and Whisper
+Large V3 Turbo already present, run `bash build.sh --update-installed`. This
+validates both paths, builds and verifies a signed candidate, and restores the
+original app if the update fails to launch. Existing downloaded models and
+preferences stay in place.
+
+
+## cmux context
+
+Enable the cmux context toggle to use recent screen text from the active cmux
+terminal when dictation starts. VoiceTuT looks for written terms and applies
+matching spellings locally. The screen text stays in memory and is excluded from
+cloud polishing. The toggle is off by default.

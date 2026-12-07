@@ -219,7 +219,8 @@ final class Pill {
 // MARK: - SwiftUI view
 
 struct PillView: View {
-    static let diameter: CGFloat = 108
+    static let diameter: CGFloat = 54
+    private static let designDiameter: CGFloat = 108
     @ObservedObject var state: PillState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -248,8 +249,11 @@ struct PillView: View {
             symbol
         }
         .foregroundStyle(PlanetTheme.ink)
-        .frame(width: Self.diameter, height: Self.diameter)
+        .frame(width: Self.designDiameter, height: Self.designDiameter)
         .clipShape(Circle())
+        .scaleEffect(Self.diameter / Self.designDiameter)
+        .frame(width: Self.diameter, height: Self.diameter)
+        .contentShape(Circle())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(status)
         .help(status)

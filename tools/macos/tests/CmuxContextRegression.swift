@@ -18,6 +18,12 @@ struct CmuxContextRegression {
         precondition(CmuxContext.apply(terms, to: "Через CMO согласуем бюджет.") == "Через CMO согласуем бюджет.")
         precondition(CmuxContext.apply(["cmux", "CMO"], to: "Открыли cmux. Через CMO.") == "Открыли cmux. Через CMO.")
         precondition(CmuxContext.apply([], to: "open роутер.") == "open роутер.")
+        let recent = CmuxContext.terms(in: "OpenRouter cmux GitHub")
+        precondition(CmuxContext.apply(recent, to: "Открываю Open Router. Потом в Симукс и на гитхаб.") ==
+                     "Открываю OpenRouter. Потом в cmux и на GitHub.")
+        precondition(CmuxContext.apply(recent, to: "Please open router settings.") == "Please open router settings.")
+        precondition(CmuxContext.apply(recent, to: "Проверить Open Routering.") == "Проверить Open Routering.")
+        precondition(Vocabulary.shared.applyAliases(to: "Войс тут и тайни эй эс ар.") == "VoiceTuT и TinyASR.")
         print("cmux context window, mixed-script correction and ambiguity guards passed.")
     }
 }

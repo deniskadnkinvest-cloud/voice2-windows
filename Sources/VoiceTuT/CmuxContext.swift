@@ -10,7 +10,7 @@ enum CmuxContext {
     private static let candidate = try! NSRegularExpression(pattern: #"(?<![\p{L}\p{N}_./@-])[A-Za-z][A-Za-z0-9]{2,31}(?![\p{L}\p{N}_/@-])"#)
     private static let contextualAliases: [String: (canonical: String, aliases: [String])] = [
         "api": ("API", ["апи", "эй пи ай"]),
-        "cmux": ("cmux", ["смюкс", "кмюкс", "смакс"]),
+        "cmux": ("cmux", ["смюкс", "кмюкс", "смакс", "симукс"]),
         "github": ("GitHub", ["гитхаб", "гит хаб"]),
         "qurylys": ("Qurylys", ["курылыс", "курылис", "құрылыс"])
     ]
@@ -152,6 +152,7 @@ enum CmuxContext {
             }
         }
         let matches = word.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        let isRussianDictation = hasCyrillic(text)
         let original = text as NSString
         let result = NSMutableString(string: text)
         var index = matches.count - 1
@@ -168,9 +169,11 @@ enum CmuxContext {
                 else { continue }
                 let key = sound(spoken)
                 guard let choices = spellings[key], choices.count == 1,
-                      let canonical = choices.first,
-                      spoken.unicodeScalars.contains(where: { (0x0400...0x052F).contains($0.value) })
-                else { continue }
+                      let canonical = choices.first else { continue }
+                let isSplitLatinName = isRussianDictation && start < index
+                    && canonical.filter(\.isUppercase).count > 1
+                    && spoken.filter { !$0.isWhitespace }.lowercased() == canonical.lowercased()
+                guard hasCyrillic(spoken) || isSplitLatinName else { continue }
                 result.replaceCharacters(in: span, with: canonical)
                 count = index - start + 1
                 break
@@ -178,6 +181,10 @@ enum CmuxContext {
             index -= count
         }
         return result as String
+    }
+
+    private static func hasCyrillic(_ text: String) -> Bool {
+        text.unicodeScalars.contains { (0x0400...0x052F).contains($0.value) }
     }
 
     private static func sound(_ text: String) -> String {

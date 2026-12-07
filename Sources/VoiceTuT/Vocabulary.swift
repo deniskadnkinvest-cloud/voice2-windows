@@ -38,7 +38,8 @@ final class Vocabulary: ObservableObject {
         ("виспер", "Whisper"), ("уиспер", "Whisper"), ("Whisper", "Whisper"),
         ("тайни аср", "TinyASR"), ("тини аср", "TinyASR"),
         ("тайниаср", "TinyASR"), ("тиниаср", "TinyASR"),
-        ("тени ACR", "TinyASR"), ("тини ACR", "TinyASR"), ("tinyACR", "TinyASR"), ("TinyASR", "TinyASR")
+        ("тени ACR", "TinyASR"), ("тини ACR", "TinyASR"), ("tinyACR", "TinyASR"),
+        ("тайни эй эс ар", "TinyASR"), ("тини эй эс ар", "TinyASR"), ("TinyASR", "TinyASR")
     ]
 
     private let storageKey = "v2.vocabulary"

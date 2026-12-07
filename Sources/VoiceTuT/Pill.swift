@@ -28,9 +28,29 @@ final class PillState: ObservableObject {
 
 // MARK: - Floating panel
 
+enum IndicatorPreferences {
+    static let diameterKey = "v2.indicator.diameter"
+    static let defaultDiameter = 46.0
+    static let diameterRange = 32.0...108.0
+    static let dragEnabledKey = "v2.indicator.dragEnabled"
+
+    static func validDiameter(_ value: Double) -> CGFloat {
+        guard value.isFinite else { return defaultDiameter }
+        return min(max(value, diameterRange.lowerBound), diameterRange.upperBound)
+    }
+
+    static var diameter: CGFloat {
+        validDiameter(UserDefaults.standard.object(forKey: diameterKey) as? Double ?? defaultDiameter)
+    }
+
+    static var dragEnabled: Bool {
+        UserDefaults.standard.object(forKey: dragEnabledKey) as? Bool ?? true
+    }
+}
+
 private final class IndicatorPanel: NSPanel {
     override func sendEvent(_ event: NSEvent) {
-        if event.type == .leftMouseDown, let contentView {
+        if event.type == .leftMouseDown, IndicatorPreferences.dragEnabled, let contentView {
             let point = contentView.convert(event.locationInWindow, from: nil)
             let bounds = contentView.bounds
             let dx = point.x - bounds.midX
@@ -59,8 +79,9 @@ final class Pill: NSObject, NSWindowDelegate {
     private static let positionPreferenceKey = "v2.indicator.position"
 
     private override init() {
+        let diameter = IndicatorPreferences.diameter
         panel = IndicatorPanel(
-            contentRect: NSRect(x: 0, y: 0, width: PillView.floatingDiameter, height: PillView.floatingDiameter),
+            contentRect: NSRect(x: 0, y: 0, width: diameter, height: diameter),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -80,9 +101,14 @@ final class Pill: NSObject, NSWindowDelegate {
             .ignoresCycle,
         ]
         panel.isMovable = true
+        panel.isMovableByWindowBackground = false
         panel.isReleasedWhenClosed = false
 
-        let host = IndicatorHostingView(rootView: PillView(state: state, isFloating: true).preferredColorScheme(.dark))
+        let view = PillView(state: state, isFloating: true) { [weak self] diameter in
+            self?.resize(to: diameter)
+        }
+        let host = IndicatorHostingView(rootView: view.preferredColorScheme(.dark))
+        host.sizingOptions = []
         host.frame = panel.contentView!.bounds
         host.autoresizingMask = [.width, .height]
         host.wantsLayer = true
@@ -210,15 +236,27 @@ final class Pill: NSObject, NSWindowDelegate {
         UserDefaults.standard.set([Double(origin.x), Double(origin.y)], forKey: Self.positionPreferenceKey)
     }
 
+    private func resize(to diameter: CGFloat) {
+        let current = panel.frame
+        guard current.width != diameter else { return }
+        let resized = CGRect(x: current.midX - diameter / 2, y: current.midY - diameter / 2,
+                             width: diameter, height: diameter)
+        let frame = panel.screen.map { clamped(resized, to: $0.visibleFrame) } ?? resized
+        panel.setFrame(frame, display: true)
+    }
+
+    private func clamped(_ frame: CGRect, to visible: CGRect) -> CGRect {
+        let x = min(max(frame.minX, visible.minX), max(visible.minX, visible.maxX - frame.width))
+        let y = min(max(frame.minY, visible.minY), max(visible.minY, visible.maxY - frame.height))
+        return CGRect(origin: CGPoint(x: x, y: y), size: frame.size)
+    }
+
     private func restorePosition() {
         if let coordinates = UserDefaults.standard.array(forKey: Self.positionPreferenceKey) as? [Double],
            coordinates.count == 2, coordinates.allSatisfy(\.isFinite) {
             let saved = CGRect(origin: CGPoint(x: coordinates[0], y: coordinates[1]), size: panel.frame.size)
             if let screen = NSScreen.screens.first(where: { $0.visibleFrame.intersects(saved) }) {
-                let visible = screen.visibleFrame
-                let x = min(max(saved.minX, visible.minX), visible.maxX - saved.width)
-                let y = min(max(saved.minY, visible.minY), visible.maxY - saved.height)
-                panel.setFrameOrigin(NSPoint(x: x, y: y))
+                panel.setFrameOrigin(clamped(saved, to: screen.visibleFrame).origin)
                 return
             }
         }
@@ -231,14 +269,15 @@ final class Pill: NSObject, NSWindowDelegate {
 // MARK: - SwiftUI view
 
 struct PillView: View {
-    static let floatingDiameter: CGFloat = 46
     static let opacityPreferenceKey = "v2.indicator.opacity"
     static let opacityRange = 0.25...1.0
 
     private static let designDiameter: CGFloat = 108
-    private var diameter: CGFloat { isFloating ? Self.floatingDiameter : 54 }
+    private var diameter: CGFloat { isFloating ? IndicatorPreferences.validDiameter(overlayDiameter) : 54 }
     @ObservedObject var state: PillState
     var isFloating = false
+    var onDiameterChange: ((CGFloat) -> Void)? = nil
+    @AppStorage(IndicatorPreferences.diameterKey) private var overlayDiameter = IndicatorPreferences.defaultDiameter
     @AppStorage(PillView.opacityPreferenceKey) private var overlayOpacity = 1.0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -273,6 +312,7 @@ struct PillView: View {
         .frame(width: diameter, height: diameter)
         .contentShape(Circle())
         .opacity(isFloating ? overlayOpacity : 1)
+        .onChange(of: diameter) { _, diameter in onDiameterChange?(diameter) }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(status)
         .help(status)

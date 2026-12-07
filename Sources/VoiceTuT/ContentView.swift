@@ -38,6 +38,8 @@ struct MainView: View {
     @State private var page: Page = .dictation
     @State private var confirmsHistoryClear = false
     @AppStorage(PillView.opacityPreferenceKey) private var indicatorOpacity = 1.0
+    @AppStorage(IndicatorPreferences.diameterKey) private var indicatorDiameter = IndicatorPreferences.defaultDiameter
+    @AppStorage(IndicatorPreferences.dragEnabledKey) private var indicatorDragEnabled = true
     @State private var showsScreenOptions = false
 
     var body: some View {
@@ -359,22 +361,38 @@ struct MainView: View {
 
             Divider()
 
-            HStack(spacing: 16) {
-                Text("Непрозрачность индикатора")
-                    .fixedSize(horizontal: true, vertical: false)
-                Slider(value: $indicatorOpacity, in: PillView.opacityRange, step: 0.05) {
+            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
+                GridRow {
                     Text("Непрозрачность индикатора")
+                        .fixedSize(horizontal: true, vertical: false)
+                    Slider(value: $indicatorOpacity, in: PillView.opacityRange, step: 0.05) {
+                        Text("Непрозрачность индикатора")
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: 280)
+                    .accessibilityValue(indicatorOpacity.formatted(.percent.precision(.fractionLength(0))))
+                    Text(indicatorOpacity, format: .percent.precision(.fractionLength(0)))
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 52, alignment: .trailing)
                 }
-                .labelsHidden()
-                .frame(maxWidth: 280)
-                .accessibilityValue(indicatorOpacity.formatted(.percent.precision(.fractionLength(0))))
-                Text(indicatorOpacity, format: .percent.precision(.fractionLength(0)))
-                    .font(.callout.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .frame(width: 42, alignment: .trailing)
+                GridRow {
+                    Text("Размер индикатора")
+                        .fixedSize(horizontal: true, vertical: false)
+                    Slider(value: $indicatorDiameter, in: IndicatorPreferences.diameterRange, step: 2) {
+                        Text("Размер индикатора")
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: 280)
+                    .accessibilityValue("\(Int(IndicatorPreferences.validDiameter(indicatorDiameter))) пт")
+                    Text("\(Int(IndicatorPreferences.validDiameter(indicatorDiameter))) пт")
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 52, alignment: .trailing)
+                }
             }
-            Text("Перетащи круг, чтобы переместить его.")
-                .font(.system(size: 10)).foregroundColor(.secondary)
+            Toggle("Разрешить перетаскивание", isOn: $indicatorDragEnabled)
+                .toggleStyle(.checkbox)
 
             DisclosureGroup("Диагностика") {
                 Button("Проверить клавишу диктовки") { app.diagnoseHotkey() }

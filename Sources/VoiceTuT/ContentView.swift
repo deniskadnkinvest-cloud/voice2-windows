@@ -166,63 +166,74 @@ struct MainView: View {
     }
 
     private var dictationCard: some View {
-        HStack(spacing: 16) {
-            VStack(alignment: .leading, spacing: 12) {
-                Text(dictationTitle)
-                    .font(.system(size: 35, weight: .semibold))
-                    .tracking(-1.1)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityAddTraits(.isHeader)
-                Text(dictationMessage)
-                    .font(.callout)
-                    .foregroundStyle(PlanetTheme.muted)
-                    .fixedSize(horizontal: false, vertical: true)
-                if app.micOK {
-                    HoldButton(isDown: app.isRecording,
-                               onPress: { Task { @MainActor in app.startRecording() } },
-                               onRelease: { Task { @MainActor in app.stopRecording() } })
-                        .frame(width: 210, height: 40)
-                        .accessibilityLabel("Удерживай для диктовки")
-                } else {
-                    Button("Выдать доступ к микрофону") {
-                        Task { await app.requestMic() }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
+        VStack(alignment: .leading, spacing: 12) {
+            Text(dictationTitle)
+                .font(.system(size: 35, weight: .semibold))
+                .tracking(-1.1)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+            Text(dictationMessage)
+                .font(.callout)
+                .foregroundStyle(PlanetTheme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+            if app.micOK {
+                HoldButton(isDown: app.isRecording,
+                           onPress: { Task { @MainActor in app.startRecording() } },
+                           onRelease: { Task { @MainActor in app.stopRecording() } })
+                    .frame(width: 210, height: 40)
+                    .accessibilityLabel("Удерживай для диктовки")
+            } else {
+                Button("Выдать доступ к микрофону") {
+                    Task { await app.requestMic() }
                 }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            PillView(state: pill)
-                .padding(.trailing, 9)
         }
         .padding(25)
-        .frame(minHeight: 270)
-        .background {
-            GeometryReader { proxy in
-                ZStack(alignment: .trailing) {
-                    PlanetTheme.canvas
-                    if let illustration = PlanetTheme.illustration {
-                        Image(nsImage: illustration)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: proxy.size.width * 0.79, height: proxy.size.height)
-                            .clipped()
-                    }
-                    LinearGradient(stops: [
-                        .init(color: PlanetTheme.canvas, location: 0),
-                        .init(color: PlanetTheme.canvas.opacity(0.93), location: 0.25),
-                        .init(color: PlanetTheme.canvas.opacity(0.13), location: 0.82)
-                    ], startPoint: .leading, endPoint: .trailing)
-                }
-            }
-            .accessibilityHidden(true)
-        }
+        .padding(.trailing, 54)
+        .frame(maxWidth: .infinity, minHeight: 270, alignment: .leading)
+        .background { dictationArtwork }
         .clipShape(RoundedRectangle(cornerRadius: 19))
         .overlay {
             RoundedRectangle(cornerRadius: 19).strokeBorder(PlanetTheme.edge, lineWidth: 1)
                 .allowsHitTesting(false)
         }
+    }
+
+    private var dictationArtwork: some View {
+        GeometryReader { proxy in
+            let card = proxy.size
+            let artworkWidth = card.width * 0.79
+            let art = PlanetTheme.illustration
+            let imageSize = art?.size ?? CGSize(width: 1200, height: 800)
+            let scale = max(artworkWidth / imageSize.width, card.height / imageSize.height)
+            let drawnWidth = imageSize.width * scale
+            let drawnHeight = imageSize.height * scale
+            // The upper-right arc of the orbit in the source illustration.
+            let orbit = UnitPoint(x: 0.89, y: 0.365)
+            ZStack(alignment: .trailing) {
+                PlanetTheme.canvas
+                if let art {
+                    Image(nsImage: art)
+                        .resizable()
+                        .frame(width: drawnWidth, height: drawnHeight)
+                        .frame(width: artworkWidth, height: card.height, alignment: .trailing)
+                        .clipped()
+                }
+                LinearGradient(stops: [
+                    .init(color: PlanetTheme.canvas, location: 0),
+                    .init(color: PlanetTheme.canvas.opacity(0.93), location: 0.25),
+                    .init(color: PlanetTheme.canvas.opacity(0.13), location: 0.82)
+                ], startPoint: .leading, endPoint: .trailing)
+
+                PillView(state: pill)
+                    .position(x: card.width - drawnWidth * (1 - orbit.x),
+                              y: card.height / 2 + drawnHeight * (orbit.y - 0.5))
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 
     private var dictationTitle: String {

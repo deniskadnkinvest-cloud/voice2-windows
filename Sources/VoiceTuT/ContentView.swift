@@ -53,6 +53,7 @@ struct MainView: View {
     @AppStorage(PillView.opacityPreferenceKey) private var indicatorOpacity = 1.0
     @AppStorage(IndicatorPreferences.diameterKey) private var indicatorDiameter = IndicatorPreferences.defaultDiameter
     @AppStorage(IndicatorPreferences.dragEnabledKey) private var indicatorDragEnabled = true
+    @AppStorage(IndicatorPreferences.behindWindowsKey) private var indicatorBehindWindows = false
     @State private var showsScreenOptions = false
 
     var body: some View {
@@ -405,6 +406,8 @@ struct MainView: View {
                 }
             }
             Toggle("Разрешить перетаскивание", isOn: $indicatorDragEnabled)
+                .toggleStyle(.checkbox)
+            Toggle("Убирать индикатор за окна в покое", isOn: $indicatorBehindWindows)
                 .toggleStyle(.checkbox)
 
             DisclosureGroup("Диагностика") {

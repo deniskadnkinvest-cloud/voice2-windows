@@ -33,6 +33,7 @@ enum IndicatorPreferences {
     static let defaultDiameter = 46.0
     static let diameterRange = 32.0...108.0
     static let dragEnabledKey = "v2.indicator.dragEnabled"
+    static let behindWindowsKey = "v2.indicator.behindWindowsWhenIdle"
 
     static func validDiameter(_ value: Double) -> CGFloat {
         guard value.isFinite else { return defaultDiameter }
@@ -43,30 +44,46 @@ enum IndicatorPreferences {
         validDiameter(UserDefaults.standard.object(forKey: diameterKey) as? Double ?? defaultDiameter)
     }
 
+    static var behindWindowsWhenIdle: Bool {
+        UserDefaults.standard.bool(forKey: behindWindowsKey)
+    }
+
     static var dragEnabled: Bool {
         UserDefaults.standard.object(forKey: dragEnabledKey) as? Bool ?? true
     }
 }
 
-private final class IndicatorPanel: NSPanel {
-    override func sendEvent(_ event: NSEvent) {
-        if event.type == .leftMouseDown, IndicatorPreferences.dragEnabled, let contentView {
-            let point = contentView.convert(event.locationInWindow, from: nil)
-            let bounds = contentView.bounds
-            let dx = point.x - bounds.midX
-            let dy = point.y - bounds.midY
-            let radius = min(bounds.width, bounds.height) / 2
-            if dx * dx + dy * dy <= radius * radius {
-                performDrag(with: event)
-                return
-            }
-        }
-        super.sendEvent(event)
-    }
-}
-
 private final class IndicatorHostingView<Content: View>: NSHostingView<Content> {
+    private var grab: (pointer: NSPoint, origin: NSPoint)?
+    var isTrackingDrag: Bool { grab != nil }
+
+    override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        let dx = local.x - bounds.midX
+        let dy = local.y - bounds.midY
+        let radius = min(bounds.width, bounds.height) / 2
+        // Route the entire orb to this view, including its SwiftUI icon and label.
+        return dx * dx + dy * dy <= radius * radius ? self : nil
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard IndicatorPreferences.dragEnabled, let window else { return }
+        grab = (window.convertPoint(toScreen: event.locationInWindow), window.frame.origin)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard IndicatorPreferences.dragEnabled, let grab, let window else { return }
+        let pointer = NSEvent.mouseLocation
+        window.setFrameOrigin(NSPoint(x: grab.origin.x + pointer.x - grab.pointer.x,
+                                      y: grab.origin.y + pointer.y - grab.pointer.y))
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        grab = nil
+    }
 }
 
 @MainActor
@@ -75,19 +92,20 @@ final class Pill: NSObject, NSWindowDelegate {
 
     let state = PillState()
     private let panel: NSPanel
-    private var hideWork: DispatchWorkItem?
+    private var hideTask: Task<Void, Never>?
+    private var isTrackingDrag: () -> Bool = { false }
+    private var keepOnTopTimer: Timer?
     private static let positionPreferenceKey = "v2.indicator.position"
 
     private override init() {
         let diameter = IndicatorPreferences.diameter
-        panel = IndicatorPanel(
+        panel = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: diameter, height: diameter),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
         super.init()
-        panel.level = .statusBar
         panel.hidesOnDeactivate = false    // stays visible when Voice2 loses focus
         panel.backgroundColor = .clear
         panel.isOpaque = false
@@ -100,13 +118,15 @@ final class Pill: NSObject, NSWindowDelegate {
             .stationary,
             .ignoresCycle,
         ]
-        panel.isMovable = true
+        panel.isMovable = false
         panel.isMovableByWindowBackground = false
         panel.isReleasedWhenClosed = false
 
-        let view = PillView(state: state, isFloating: true) { [weak self] diameter in
+        let view = PillView(state: state, isFloating: true, onDiameterChange: { [weak self] diameter in
             self?.resize(to: diameter)
-        }
+        }, onWindowOrderChange: { [weak self] in
+            self?.updateWindowOrder()
+        })
         let host = IndicatorHostingView(rootView: view.preferredColorScheme(.dark))
         host.sizingOptions = []
         host.frame = panel.contentView!.bounds
@@ -114,121 +134,96 @@ final class Pill: NSObject, NSWindowDelegate {
         host.wantsLayer = true
         host.layer?.backgroundColor = NSColor.clear.cgColor
         panel.contentView = host
+        isTrackingDrag = { [weak host] in host?.isTrackingDrag == true }
 
         restorePosition()
         panel.delegate = self
 
-        // Пилюля персистентна: всегда на экране, в покое сворачивается в маленькую
-        // точку-микрофон. Так оператор всегда видит, где она и в каком состоянии.
-        panel.orderFrontRegardless()
-        startKeepOnTop()
+        updateWindowOrder()
     }
 
     func show() {
         cancelHide()
-        Task { @MainActor in self.state.phase = .recording(0) }
-        // No reposition() here — preserves user's dragged location
-        panel.orderFrontRegardless()
-        startKeepOnTop()
+        setPhase(.recording(0))
     }
 
     func setQueueCount(_ n: Int) {
-        Task { @MainActor in
-            let prev = self.state.queueCount
-            self.state.queueCount = max(0, n)
-            // Есть фоновая задача, а пилюля в покое — поднять в transcribing,
-            // чтобы оператор видел, что идёт обработка.
-            if self.state.queueCount > 0, case .idle = self.state.phase {
-                self.state.phase = .transcribing
-                self.panel.orderFrontRegardless()
-            }
-            // Очередь опустела и пилюля висит в пассивном transcribing — свернуть в покой.
-            if prev > 0 && self.state.queueCount == 0,
-               case .transcribing = self.state.phase {
-                self.hide()
-            }
+        let previous = state.queueCount
+        state.queueCount = max(0, n)
+        if state.queueCount > 0, case .idle = state.phase {
+            setPhase(.transcribing)
+        } else if previous > 0, state.queueCount == 0, case .transcribing = state.phase {
+            hide()
         }
     }
 
-    // Periodic re-front while the panel is shown — guards against other apps'
-    // high-level panels stealing the top spot.
-    private var rebrigingTimer: Timer?
-
-    private func startKeepOnTop() {
-        rebrigingTimer?.invalidate()
-        rebrigingTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            Task { @MainActor in
-                if self.panel.isVisible { self.panel.orderFrontRegardless() }
-            }
-        }
+    private func setPhase(_ phase: PillPhase) {
+        state.phase = phase
+        updateWindowOrder()
     }
 
-    private func stopKeepOnTop() {
-        rebrigingTimer?.invalidate()
-        rebrigingTimer = nil
+    private func updateWindowOrder() {
+        if case .idle = state.phase, IndicatorPreferences.behindWindowsWhenIdle {
+            keepOnTopTimer?.invalidate()
+            keepOnTopTimer = nil
+            panel.level = .normal
+            panel.orderBack(nil)
+        } else {
+            panel.level = .statusBar
+            if !isTrackingDrag() { panel.orderFrontRegardless() }
+            if keepOnTopTimer == nil {
+                keepOnTopTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+                    Task { @MainActor in
+                        guard let self, self.panel.level == .statusBar, self.panel.isVisible,
+                              !self.isTrackingDrag() else { return }
+                        self.panel.orderFrontRegardless()
+                    }
+                }
+            }
+        }
     }
 
     func update(seconds: Int) {
-        Task { @MainActor in self.state.phase = .recording(seconds) }
+        state.phase = .recording(seconds)
     }
 
     func showTranscribing() {
         cancelHide()
-        Task { @MainActor in self.state.phase = .transcribing }
-        panel.orderFrontRegardless()
+        setPhase(.transcribing)
     }
 
     func showResult(_ text: String) {
-        Task { @MainActor in self.state.phase = .done(text) }
-        panel.orderFrontRegardless()
+        setPhase(.done(text))
         scheduleHide()
     }
 
     func showError(_ msg: String) {
-        Task { @MainActor in self.state.phase = .error(msg) }
-        panel.orderFrontRegardless()
+        setPhase(.error(msg))
         scheduleHide()
     }
 
-    // "hide" теперь = свернуть в покоящуюся точку, НЕ убирать с экрана.
-    // Пилюля персистентна по требованию оператора — иначе непонятно, идёт запись или нет.
     func hide() {
         cancelHide()
-        Task { @MainActor in self.state.phase = .idle }
-        // Панель остаётся видимой; keepOnTop продолжает работать.
-        panel.orderFrontRegardless()
-    }
-
-    // Полное скрытие — на случай если когда-нибудь понадобится (сейчас не используется).
-    func hideCompletely() {
-        cancelHide()
-        stopKeepOnTop()
-        Task { @MainActor in self.state.phase = .idle }
-        panel.orderOut(nil)
+        setPhase(.idle)
     }
 
     private func scheduleHide() {
         cancelHide()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            Task { @MainActor in
-                if self.state.queueCount > 0 {
-                    // ещё есть фоновые задачи — оставляем пилюлю висеть в transcribing
-                    self.state.phase = .transcribing
-                    self.panel.orderFrontRegardless()
-                } else {
-                    self.hide()
-                }
+        hideTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(2.5))
+            } catch {
+                return
             }
+            guard let self, !Task.isCancelled else { return }
+            self.hideTask = nil
+            self.setPhase(self.state.queueCount > 0 ? .transcribing : .idle)
         }
-        hideWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
     }
 
     private func cancelHide() {
-        hideWork?.cancel()
-        hideWork = nil
+        hideTask?.cancel()
+        hideTask = nil
     }
 
     func windowDidMove(_ notification: Notification) {
@@ -277,8 +272,10 @@ struct PillView: View {
     @ObservedObject var state: PillState
     var isFloating = false
     var onDiameterChange: ((CGFloat) -> Void)? = nil
+    var onWindowOrderChange: (() -> Void)? = nil
     @AppStorage(IndicatorPreferences.diameterKey) private var overlayDiameter = IndicatorPreferences.defaultDiameter
     @AppStorage(PillView.opacityPreferenceKey) private var overlayOpacity = 1.0
+    @AppStorage(IndicatorPreferences.behindWindowsKey) private var behindWindowsWhenIdle = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private enum Activity { case ready, recording, processing, done, error }
@@ -313,6 +310,7 @@ struct PillView: View {
         .contentShape(Circle())
         .opacity(isFloating ? overlayOpacity : 1)
         .onChange(of: diameter) { _, diameter in onDiameterChange?(diameter) }
+        .onChange(of: behindWindowsWhenIdle) { onWindowOrderChange?() }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(status)
         .help(status)

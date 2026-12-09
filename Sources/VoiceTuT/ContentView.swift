@@ -459,14 +459,15 @@ struct MainView: View {
                         .font(.system(size: 10)).foregroundColor(.green)
                         .transition(.opacity)
                 }
-                if !app.history.isEmpty {
-                    Button("Очистить") { confirmsHistoryClear = true }
+                if app.history.contains(where: { $0.recoveryFile == nil }) {
+                    Button("Очистить текст") { confirmsHistoryClear = true }
                         .buttonStyle(.plain).font(.system(size: 10)).foregroundColor(.secondary)
+                        .disabled(!app.canRetryHistory)
                 }
             }
             .animation(.easeInOut(duration: 0.2), value: copiedHistoryID)
-            .confirmationDialog("Очистить историю диктовок?", isPresented: $confirmsHistoryClear) {
-                Button("Очистить историю", role: .destructive) { app.clearHistory() }
+            .confirmationDialog("Удалить распознанный текст из истории?", isPresented: $confirmsHistoryClear) {
+                Button("Удалить текст", role: .destructive) { app.clearHistory() }
             }
 
             if app.history.isEmpty {
@@ -491,29 +492,44 @@ struct MainView: View {
                 .font(.system(size: 9, design: .monospaced))
                 .foregroundColor(.secondary)
                 .frame(width: 36, alignment: .leading)
-            Text(entry.text)
-                .font(.system(size: 11))
-                .foregroundColor(isCopied ? .accentColor : .primary)
-                .lineLimit(page == .dictation ? 3 : nil)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-                .onTapGesture { copyHistoryRow(entry) }
-            Button(action: { editingEntry = entry }) {
-                Image(systemName: "pencil")
-                    .font(.system(size: 10))
-                    .foregroundColor(.secondary)
+            if let audio = entry.audioURL {
+                let processing = app.processingHistoryID == entry.id
+                let available = FileManager.default.isReadableFile(atPath: audio.path)
+                Text(processing ? "Распознаём речь…" : available ? "Речь не распознана" : "Аудиофайл недоступен")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if !processing && available {
+                    Button("Распознать повторно") { app.retryHistory(entry.id) }
+                        .buttonStyle(.borderless)
+                        .font(.system(size: 11))
+                        .disabled(!app.canRetryHistory)
+                }
+            } else {
+                Text(entry.text)
+                    .font(.system(size: 11))
+                    .foregroundColor(isCopied ? .accentColor : .primary)
+                    .lineLimit(page == .dictation ? 3 : nil)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .onTapGesture { copyHistoryRow(entry) }
+                Button(action: { editingEntry = entry }) {
+                    Image(systemName: "pencil")
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Исправить и обучить словарь")
+                Button {
+                    copyHistoryRow(entry)
+                } label: {
+                    Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 12))
+                        .foregroundColor(isCopied ? .green : .secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isCopied ? "Скопировано" : "Скопировать диктовку")
             }
-            .buttonStyle(.plain)
-            .help("Исправить и обучить словарь")
-            Button {
-                copyHistoryRow(entry)
-            } label: {
-                Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
-                    .font(.system(size: 12))
-                    .foregroundColor(isCopied ? .green : .secondary)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(isCopied ? "Скопировано" : "Скопировать диктовку")
         }
         .padding(.vertical, 3)
         .padding(.horizontal, 4)

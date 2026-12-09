@@ -58,6 +58,10 @@ final class Recorder {
     private var previousFinalization: DispatchGroup?
     var isFinalizing: Bool { previousFinalization?.wait(timeout: .now()) == .timedOut }
 
+    func recoveredRecording(from url: URL) -> Recording {
+        Recording(url: url, session: Session(), finalized: previousFinalization ?? DispatchGroup(), meter: PeakMeter())
+    }
+
     private(set) var currentURL: URL?
     fileprivate final class Session: @unchecked Sendable {
         private let lock = NSLock()

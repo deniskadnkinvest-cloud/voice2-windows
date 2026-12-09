@@ -12,6 +12,11 @@ struct HistoryEntry: Identifiable, Codable {
     var id = UUID()
     let text: String
     let timestamp: Date
+    var recoveryFile: UUID?
+
+    var audioURL: URL? {
+        recoveryFile.map { Recorder.recoveryDirectory.appendingPathComponent($0.uuidString + ".wav") }
+    }
 }
 
 @MainActor
@@ -26,6 +31,7 @@ final class AppState: ObservableObject {
     @Published var logLines: [LogEntry] = []
     @Published var history: [HistoryEntry] = []
     @Published var inFlightCount: Int = 0
+    @Published private(set) var processingHistoryID: UUID?
 
     private let diagnostics = Logger(subsystem: "com.voicetut.local", category: "dictation")
     private var processingTask: Task<Void, Never>?
@@ -84,6 +90,7 @@ final class AppState: ObservableObject {
         }
 
         loadHistory()
+        importRecoveryHistory()
 
         // Synchronous checks — run before SwiftUI renders the first frame
         // so badges are correct on launch without any flicker.
@@ -199,8 +206,25 @@ final class AppState: ObservableObject {
         log("⏸ Остановлено, получаю текст…")
         Pill.shared.showTranscribing()
 
-        let gen = self.generation  // captured — identifies this specific recording
+        guard let fileID = UUID(uuidString: recording.url.deletingPathExtension().lastPathComponent) else { return }
+        let entry = HistoryEntry(text: "", timestamp: Date(), recoveryFile: fileID)
+        history.insert(entry, at: 0)
+        saveHistory()
+        process(recording, historyID: entry.id, generation: generation)
+    }
 
+    var canRetryHistory: Bool { !isRecording && processingTask == nil }
+
+    func retryHistory(_ id: UUID) {
+        guard canRetryHistory, let entry = history.first(where: { $0.id == id }),
+              let audio = entry.audioURL, FileManager.default.isReadableFile(atPath: audio.path) else { return }
+        Pill.shared.showTranscribing()
+        log("Повторное распознавание из истории")
+        process(recorder.recoveredRecording(from: audio), historyID: id, generation: nil)
+    }
+
+    private func process(_ recording: Recorder.Recording, historyID: UUID, generation: Int?) {
+        processingHistoryID = historyID
         inFlightCount = 1
         Pill.shared.setQueueCount(inFlightCount)
         processingRecording = recording
@@ -213,6 +237,7 @@ final class AppState: ObservableObject {
             guard await recording.waitUntilFinalized() else {
                 recording.cancelRecognition()
                 await MainActor.run {
+                    guard !Task.isCancelled else { return }
                     self.log("Аудиозапись не закрылась вовремя · файл оставлен в папке восстановления")
                     self.diagnostics.error("Audio finalization timed out")
                     Pill.shared.showError("Аудиозапись не закрылась вовремя")
@@ -223,8 +248,11 @@ final class AppState: ObservableObject {
             let peak = recording.peak
             if peak > -150 && peak < self.silenceThreshold {
                 recording.cancelRecognition()
-                try? FileManager.default.removeItem(at: recording.url)
-                await MainActor.run { Pill.shared.hide() }
+                await MainActor.run {
+                    guard !Task.isCancelled else { return }
+                    self.log("На записи не слышно речи · аудио доступно в истории")
+                    Pill.shared.showError("Речь не распознана · аудио в истории")
+                }
                 return
             }
             guard let raw = await recording.transcribe(),
@@ -232,9 +260,9 @@ final class AppState: ObservableObject {
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
                     guard !Task.isCancelled else { return }
-                    self.log("Не удалось распознать речь · проверь папку восстановления")
+                    self.log("Не удалось распознать речь · повтор доступен в истории")
                     self.diagnostics.error("TinyASR returned no transcription")
-                    Pill.shared.showError("Речь не распознана · проверь папку восстановления")
+                    Pill.shared.showError("Речь не распознана · проверь историю")
                 }
                 return
             }
@@ -243,18 +271,19 @@ final class AppState: ObservableObject {
                 self.log("Распознавание завершено · TinyASR")
                 self.diagnostics.notice("TinyASR completed")
             }
-            if await self.finishJob(recognized: raw, gen: gen) {
+            if await self.finishJob(recognized: raw, gen: generation, historyID: historyID) {
                 try? FileManager.default.removeItem(at: recording.url)
             }
         }
     }
 
     func cancelProcessing(fromHotkey: Bool = false) {
-        guard let processingTask, !processingTask.isCancelled else { return }
+        guard let processingTask, !processingTask.isCancelled, let processingHistoryID,
+              history.contains(where: { $0.id == processingHistoryID && $0.recoveryFile != nil }) else { return }
         processingTask.cancel()
         processingRecording?.cancelRecognition()
         Pill.shared.showError("Распознавание отменено")
-        log("Распознавание отменено · аудио оставлено в папке восстановления")
+        log("Распознавание отменено · повтор доступен в истории")
         if fromHotkey {
             diagnostics.notice("Processing cancelled by dictation shortcut")
         } else {
@@ -267,6 +296,7 @@ final class AppState: ObservableObject {
         Pill.shared.setQueueCount(0)
         processingTask = nil
         processingRecording = nil
+        processingHistoryID = nil
         contextTask?.cancel()
         contextTask = nil
         pasteDestinationTask?.cancel()
@@ -291,7 +321,7 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func finishJob(recognized: String, gen: Int) async -> Bool {
+    private func finishJob(recognized: String, gen: Int?, historyID: UUID) async -> Bool {
         let context: WindowContext.Capture?
         if let contextTask {
             context = await awaitWithinDeadline(contextTask, seconds: 1.2) ?? nil
@@ -311,7 +341,7 @@ final class AppState: ObservableObject {
             diagnostics.notice("Context unavailable")
         }
 
-        let isLatest = generation == gen
+        let isLatest = gen == generation
 
         let text = Vocabulary.shared.applyAliases(to: recognized)
         let savedAliases = Vocabulary.shared.contextAliases
@@ -328,22 +358,20 @@ final class AppState: ObservableObject {
             return false
         }
 
+        guard completeHistory(historyID, text: clean) else { return false }
         UsageTracker.shared.addWords(from: clean)
         let used = UsageTracker.shared.wordsThisMonth
         let limit = UsageTracker.freeLimit
-        let entryID = self.appendHistory(clean)
 
-        if isLatest {
+        if let gen, isLatest {
             self.log("✅ \"\(String(clean.prefix(60)))\"  [\(used)/\(limit) слов]")
             Pill.shared.showResult(clean)
             await self.injectText(clean, gen: gen)
         } else {
-            // Новая запись уже стартовала — не вставляем, чтобы не уронить текст
-            // в чужой контекст. Транскрипт уже в истории, можно скопировать кликом.
-            self.log("💾 Фоновая запись готова, добавлена в историю (новая запись активна — не вставляем)")
+            self.log("Текст сохранён в истории")
+            Pill.shared.showResult(clean)
         }
-        guard !Task.isCancelled else { return false }
-        if entryID != nil, !terms.isEmpty, context?.usesVisualText != true {
+        if !Task.isCancelled, !terms.isEmpty, context?.usesVisualText != true {
             let evidence = recognized == text ? result : CmuxContext.resolve(terms, in: recognized, learned: savedAliases)
             let learned = Vocabulary.shared.observeContext(evidence.observations)
             if UserDefaults.standard.object(forKey: Vocabulary.contextLearningKey) as? Bool != false {
@@ -356,7 +384,7 @@ final class AppState: ObservableObject {
                 diagnostics.notice("Learned \(learned, privacy: .public) vocabulary aliases")
             }
         }
-        return entryID != nil
+        return true
     }
 
     // Выбор устройства ввода по настройке `v2.audio.device`:
@@ -499,19 +527,50 @@ final class AppState: ObservableObject {
         UserDefaults.standard.set(data, forKey: historyKey)
     }
 
-    @discardableResult
-    func appendHistory(_ text: String) -> UUID? {
-        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return nil }
-        let entry = HistoryEntry(text: clean, timestamp: Date())
-        history.insert(entry, at: 0)
-        if history.count > historyLimit { history = Array(history.prefix(historyLimit)) }
+    private func importRecoveryHistory() {
+        let key = "v2.history.recoveryImported"
+        guard !UserDefaults.standard.bool(forKey: key) else { return }
+        let keys: Set<URLResourceKey> = [.creationDateKey, .isRegularFileKey]
+        let files: [URL]
+        do {
+            files = try FileManager.default.contentsOfDirectory(at: Recorder.recoveryDirectory,
+                                                               includingPropertiesForKeys: Array(keys))
+        } catch {
+            return
+        }
+        let existing = Set(history.compactMap(\.recoveryFile))
+        let recoveries = files.compactMap { file -> HistoryEntry? in
+            guard file.pathExtension == "wav",
+                  let id = UUID(uuidString: file.deletingPathExtension().lastPathComponent),
+                  !existing.contains(id),
+                  let values = try? file.resourceValues(forKeys: keys), values.isRegularFile == true,
+                  let audio = try? AVAudioFile(forReading: file), audio.length > 0 else { return nil }
+            return HistoryEntry(text: "", timestamp: values.creationDate ?? Date(), recoveryFile: id)
+        }
+        if !recoveries.isEmpty {
+            history = (history + recoveries).sorted { $0.timestamp > $1.timestamp }
+            saveHistory()
+        }
+        UserDefaults.standard.set(true, forKey: key)
+    }
+
+    private func completeHistory(_ id: UUID, text: String) -> Bool {
+        guard let index = history.firstIndex(where: { $0.id == id && $0.recoveryFile != nil }) else { return false }
+        history[index] = HistoryEntry(id: id, text: text, timestamp: history[index].timestamp)
+        var remaining = historyLimit - 1
+        history.removeAll { entry in
+            guard entry.id != id, entry.recoveryFile == nil else { return false }
+            guard remaining > 0 else { return true }
+            remaining -= 1
+            return false
+        }
         saveHistory()
-        return entry.id
+        return true
     }
 
     func clearHistory() {
-        history.removeAll()
+        guard canRetryHistory else { return }
+        history.removeAll { $0.recoveryFile == nil }
         saveHistory()
     }
 

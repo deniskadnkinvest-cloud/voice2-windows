@@ -60,6 +60,10 @@ enum AudioDevices {
         return inputDevices().first(where: { $0.id == devID })
     }
 
+    static func uid(for deviceID: AudioDeviceID) -> String? {
+        stringProperty(deviceID, kAudioDevicePropertyDeviceUID)
+    }
+
     static func device(forUID uid: String) -> AudioInputDevice? {
         inputDevices().first(where: { $0.uid == uid })
     }

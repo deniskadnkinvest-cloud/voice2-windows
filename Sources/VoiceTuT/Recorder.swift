@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreAudio
+import CoreMedia
 import OSLog
 
 // Stream live audio to TinyASR and keep a recoverable recording until transcription succeeds.
@@ -105,11 +106,13 @@ final class Recorder {
     // Серийная очередь для ВСЕХ операций AVAudioEngine/CoreAudio — никогда не main.
     private let audioQueue = DispatchQueue(label: "com.voicetut.audio", qos: .userInitiated)
 
-    // AVAudioEngine path
     private var engine: AVAudioEngine?
-    private var engineCapture: EngineCapture?
+    private var deviceSession: AVCaptureSession?
+    private var deviceDelegate: DeviceCaptureDelegate?
+    private var streamingCapture: StreamingCapture?
+    private let captureOutputQueue = DispatchQueue(label: "com.voicetut.device-audio", qos: .userInitiated)
 
-    private final class EngineCapture {
+    private final class StreamingCapture {
         private let lock = NSLock()
         private var file: AVAudioFile?
         private var converter: AVAudioConverter?
@@ -166,6 +169,28 @@ final class Recorder {
         }
     }
 
+    private final class DeviceCaptureDelegate: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
+        private let receive: (AVAudioPCMBuffer) -> Void
+
+        init(receive: @escaping (AVAudioPCMBuffer) -> Void) { self.receive = receive }
+
+        func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer,
+                           from connection: AVCaptureConnection) {
+            let count = CMSampleBufferGetNumSamples(sample)
+            guard count > 0, count <= Int(Int32.max),
+                  let description = CMSampleBufferGetFormatDescription(sample),
+                  let stream = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee,
+                  stream.mFormatID == kAudioFormatLinearPCM, stream.mSampleRate.isFinite,
+                  stream.mSampleRate > 0, stream.mChannelsPerFrame > 0,
+                  let buffer = AVAudioPCMBuffer(pcmFormat: AVAudioFormat(cmAudioFormatDescription: description),
+                                               frameCapacity: AVAudioFrameCount(count)) else { return }
+            buffer.frameLength = AVAudioFrameCount(count)
+            guard CMSampleBufferCopyPCMDataIntoAudioBufferList(sample, at: 0, frameCount: Int32(count),
+                                                              into: buffer.mutableAudioBufferList) == noErr else { return }
+            receive(buffer)
+        }
+    }
+
     // Fallback / default path
     private var legacyRecorder: AVAudioRecorder?
     private var fallbackMeter: DispatchSourceTimer?
@@ -206,19 +231,35 @@ final class Recorder {
             print("[Recorder] Input: \(label)")
             let streaming = StreamingRecognition.startIfInstalled()
             session.setWorker(streaming)
-            if (deviceID != nil || streaming != nil),
-               startEngine(url: url, deviceID: deviceID, recognition: streaming, meter: meter) {
-                let startedCapture = engineCapture
-                audioQueue.asyncAfter(deadline: .now() + 1.5) { [self] in
-                    guard let capture = startedCapture, engineCapture === capture,
-                          capture.close(onlyIfEmpty: true) else { return }
-                    Self.diagnostics.error("Streaming audio capture delivered no frames; switching to the system recorder")
-                    stopEngine()
-                    streaming?.cancel()
-                    session.setWorker(nil)
-                    startSystemRecorder(url: url, meter: meter, onFailure: onCaptureFailure)
+            if let capture = makeStreamingCapture(at: url), let format = Self.outputFormat {
+                let receive: (AVAudioPCMBuffer) -> Void = { buffer in
+                    capture.append(buffer, output: format, recognition: streaming, meter: meter)
                 }
-                return
+                // Selecting a different device after constructing AVAudioEngine can leave
+                // its graph using the Bluetooth default device's previous format.
+                let started: Bool
+                if let deviceID {
+                    started = startDeviceSession(deviceID: deviceID, receive: receive)
+                        || startEngine(deviceID: deviceID, receive: receive)
+                } else {
+                    started = startEngine(deviceID: nil, receive: receive)
+                        || startDeviceSession(deviceID: nil, receive: receive)
+                }
+                if started {
+                    streamingCapture = capture
+                    audioQueue.asyncAfter(deadline: .now() + 1.5) { [self] in
+                        guard streamingCapture === capture else { return }
+                        if deviceSession != nil { captureOutputQueue.sync {} }
+                        guard capture.close(onlyIfEmpty: true) else { return }
+                        Self.diagnostics.error("Streaming audio capture delivered no frames; switching to the system recorder")
+                        stopStreamingCapture()
+                        streaming?.cancel()
+                        session.setWorker(nil)
+                        startSystemRecorder(url: url, meter: meter, onFailure: onCaptureFailure)
+                    }
+                    return
+                }
+                _ = capture.close()
             }
             streaming?.cancel()
             session.setWorker(nil)
@@ -227,11 +268,11 @@ final class Recorder {
         return true
     }
 
-    // MARK: - AVAudioEngine path (выполняется ТОЛЬКО на audioQueue)
+    private static let outputFormat = AVAudioFormat(
+        commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false
+    )
 
-    private func startEngine(
-        url: URL, deviceID: AudioDeviceID?, recognition: StreamingRecognition?, meter: PeakMeter
-    ) -> Bool {
+    private func startEngine(deviceID: AudioDeviceID?, receive: @escaping (AVAudioPCMBuffer) -> Void) -> Bool {
         let engine = AVAudioEngine()
         let input = engine.inputNode
 
@@ -246,11 +287,56 @@ final class Recorder {
         }
 
         let hardwareFormat = input.inputFormat(forBus: 0)
-        guard hardwareFormat.sampleRate > 0, hardwareFormat.channelCount > 0,
-              let outFormat = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false
-        ) else { return false }
+        guard hardwareFormat.sampleRate > 0, hardwareFormat.channelCount > 0 else { return false }
+        input.installTap(onBus: 0, bufferSize: 4096, format: nil) { buffer, _ in receive(buffer) }
+        engine.prepare()
+        do {
+            try engine.start()
+        } catch {
+            let code = (error as NSError).code
+            Self.diagnostics.error("Streaming audio capture failed to start (code \(code, privacy: .public))")
+            input.removeTap(onBus: 0)
+            return false
+        }
+        self.engine = engine
+        Self.diagnostics.notice("Audio capture started using the streaming engine")
+        return true
+    }
 
+    private func startDeviceSession(deviceID: AudioDeviceID?, receive: @escaping (AVAudioPCMBuffer) -> Void) -> Bool {
+        let device: AVCaptureDevice?
+        if let deviceID {
+            device = AudioDevices.uid(for: deviceID).flatMap(AVCaptureDevice.init(uniqueID:))
+        } else {
+            device = AVCaptureDevice.default(for: .audio)
+        }
+        guard let device, device.hasMediaType(.audio) else { return false }
+        let input: AVCaptureDeviceInput
+        do {
+            input = try AVCaptureDeviceInput(device: device)
+        } catch {
+            let code = (error as NSError).code
+            Self.diagnostics.error("Could not open direct microphone input (code \(code, privacy: .public))")
+            return false
+        }
+
+        let session = AVCaptureSession()
+        let output = AVCaptureAudioDataOutput()
+        let delegate = DeviceCaptureDelegate(receive: receive)
+        output.setSampleBufferDelegate(delegate, queue: captureOutputQueue)
+        guard session.canAddInput(input) else { return false }
+        session.addInput(input)
+        guard session.canAddOutput(output) else { return false }
+        session.addOutput(output)
+        session.startRunning()
+        guard session.isRunning else { return false }
+        deviceSession = session
+        deviceDelegate = delegate
+        Self.diagnostics.notice("Audio capture started using a direct streaming microphone")
+        return true
+    }
+
+    private func makeStreamingCapture(at url: URL) -> StreamingCapture? {
         let fileSettings: [String: Any] = [
             AVFormatIDKey: Int(kAudioFormatLinearPCM),
             AVSampleRateKey: 16000,
@@ -267,39 +353,25 @@ final class Recorder {
             )
         } catch {
             Self.diagnostics.error("Could not open recording file (code \((error as NSError).code, privacy: .public))")
-            return false
+            return nil
         }
-
-        let capture = EngineCapture(file: file)
-        // Negotiate with the current hardware. The callback uses the format of each delivered buffer.
-        input.installTap(onBus: 0, bufferSize: 4096, format: nil) { buffer, _ in
-            capture.append(buffer, output: outFormat, recognition: recognition, meter: meter)
-        }
-
-        engine.prepare()
-        do {
-            try engine.start()
-        } catch {
-            let code = (error as NSError).code
-            Self.diagnostics.error("Streaming audio capture failed to start (code \(code, privacy: .public))")
-            input.removeTap(onBus: 0)
-            _ = capture.close()
-            return false
-        }
-        self.engine = engine
-        self.engineCapture = capture
-        Self.diagnostics.notice("Audio capture started using the streaming engine")
-        return true
+        return StreamingCapture(file: file)
     }
 
-    private func stopEngine() {
+    private func stopStreamingCapture() {
         if let engine {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
         }
         engine = nil
-        _ = engineCapture?.close()
-        engineCapture = nil
+        if let deviceSession {
+            deviceSession.stopRunning()
+            captureOutputQueue.sync {}
+        }
+        deviceSession = nil
+        deviceDelegate = nil
+        _ = streamingCapture?.close()
+        streamingCapture = nil
     }
 
     // MARK: - Default AVAudioRecorder path
@@ -358,7 +430,7 @@ final class Recorder {
         finalized.enter()
         audioQueue.async { [self] in
             defer { finalized.leave() }
-            stopEngine()
+            stopStreamingCapture()
             fallbackMeter?.cancel()
             fallbackMeter = nil
             if let legacyRecorder {

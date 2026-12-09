@@ -5,6 +5,7 @@ enum CmuxContext {
     static let bundleIdentifier = "com.cmuxterm.app"
     static let lineLimit = 120
     private static let termLimit = 512
+    private static let russianTermLimit = 96
     private static let executable = URL(fileURLWithPath: "/Applications/cmux.app/Contents/Resources/bin/cmux")
     private static let candidate = try! NSRegularExpression(pattern: #"(?<![\p{L}\p{N}_./@-])[A-Za-z][A-Za-z0-9]{2,31}(?![\p{L}\p{N}_/@-])"#)
     private static let readableDomain = try! NSRegularExpression(
@@ -17,6 +18,32 @@ enum CmuxContext {
     private static let titlePhrase = try! NSRegularExpression(
         pattern: #"(?<![\p{L}\p{N}_./@-])(?:[A-Z][A-Za-z0-9]{1,31}[ \t]+){1,2}[A-Z][A-Za-z0-9]{1,31}(?![\p{L}\p{N}_/@-])"#
     )
+    private static let russianWord = try! NSRegularExpression(
+        pattern: #"(?<![\p{L}\p{N}_./@-])[А-ЯЁ][А-Яа-яЁё]{1,31}(?![\p{L}\p{N}_/@-])"#
+    )
+    private static let quotedRussianTitle = try! NSRegularExpression(
+        pattern: #"(?:«|")([А-ЯЁ][А-Яа-яЁё]{1,30}(?:[ \t]+[А-Яа-яЁё]{2,31}){0,2})(?:»|")"#
+    )
+    private static let ordinaryRussianCaps: Set<String> = [
+        "ДА", "НЕТ", "НЕ", "НО", "НА", "ПО", "ИЗ", "ИМ", "ОН", "ОНИ", "ВЫ", "МЫ",
+        "НИ", "ЗА", "ДО", "ОТ", "ТО", "ТЫ", "СО", "НУ", "ВСЁ", "ВСЕ", "ИЛИ",
+        "ВАС", "НАС", "ИМЯ", "МИР", "СРОК", "ТЕКСТ"
+    ]
+    private static let russianVowels = Set("АЕЁИОУЫЭЮЯ")
+    private static let russianOneLetterWords = Set("авикосуя")
+    private static let commonRussianAcronyms: Set<String> = ["ИИ", "АО", "ООО", "ПАО", "ЕАЭС", "МГУ", "ООН", "СНГ", "ЦОН", "СМИ", "НКО", "МФО"]
+    private static let contextRussianNames: [String: [String]] = [
+        "роскомнадзор": ["роском надзор"],
+        "минцифры": ["мин цифры"],
+        "алматы": []
+    ]
+    private static let russianLetterNames: [Character: String] = [
+        "А": "а", "Б": "бэ", "В": "вэ", "Г": "гэ", "Д": "дэ", "Е": "е", "Ж": "жэ",
+        "З": "зэ", "И": "и", "К": "ка", "Л": "эль", "М": "эм", "Н": "эн", "О": "о",
+        "П": "пэ", "Р": "эр", "С": "эс", "Т": "тэ", "У": "у", "Ф": "эф", "Х": "ха",
+        "Ц": "цэ", "Ч": "чэ", "Ш": "ша", "Щ": "ща", "Э": "э", "Ю": "ю", "Я": "я"
+    ]
+
     private static let contextualAliases: [String: (canonical: String, aliases: [String])] = [
         "api": ("API", ["апи", "эй пи ай"]),
         "claude": ("Claude", ["клод", "клауд", "клауде"]),
@@ -164,14 +191,21 @@ enum CmuxContext {
 
     private static func terms(in lines: ArraySlice<Substring>) -> [String] {
         var terms: [String] = []
+        var russianTerms: [String] = []
         var seen = Set<String>()
         for line in lines.reversed() {
             for term in candidates(in: String(line)) {
-                if seen.insert(compact(term)).inserted { terms.append(term) }
-                if terms.count == termLimit { return terms }
+                if hasCyrillic(term) {
+                    if russianTerms.count < russianTermLimit, seen.insert(term).inserted {
+                        russianTerms.append(term)
+                    }
+                } else if terms.count < termLimit, seen.insert(compact(term)).inserted {
+                    terms.append(term)
+                }
             }
+            if terms.count == termLimit, russianTerms.count == russianTermLimit { break }
         }
-        return terms
+        return terms + russianTerms
     }
 
     private static func candidates(in text: String) -> [String] {
@@ -201,7 +235,20 @@ enum CmuxContext {
         let modelNames = qwenName.matches(in: text, range: range).compactMap { match in
             Range(match.range, in: text).map { String(text[$0]) }
         }
-        return domains + modelNames + phrases + words
+        let quotedNames = quotedRussianTitle.matches(in: text, range: range).reversed().compactMap {
+            Range($0.range(at: 1), in: text).map { String(text[$0]) }
+        }
+        let russianWords = russianWord.matches(in: text, range: range).reversed().compactMap { match -> String? in
+            guard let span = Range(match.range, in: text) else { return nil }
+            let term = String(text[span])
+            if term.allSatisfy(\.isUppercase) {
+                return isRussianAcronym(term) || canSpellRussianAcronym(term) ? term : nil
+            }
+            let previous = text[..<span.lowerBound].last(where: { !$0.isWhitespace })
+            return contextRussianNames[Correction.key(term)] != nil
+                || (term.count >= 4 && previous?.isLetter == true) ? term : nil
+        }
+        return domains + modelNames + phrases + words + quotedNames + russianWords
     }
 
     static func apply(_ terms: [String], to transcript: String, learned: [Correction] = []) -> String {
@@ -223,9 +270,30 @@ enum CmuxContext {
             }
         }
         var spellings: [String: Set<String>] = [:]
+        var russianSpellings: [String: Set<String>] = [:]
+        var russianSpelledAcronyms: [String: Set<String>] = [:]
         var latinAliases = Set<String>()
         var namesByInitial: [Character: [String: Set<String>]] = [:]
         for term in terms {
+            if hasCyrillic(term) {
+                let key = Correction.key(term)
+                if !term.allSatisfy(\.isUppercase) || isRussianAcronym(term) {
+                    russianSpellings[key, default: []].insert(term)
+                    for alias in contextRussianNames[key] ?? [] {
+                        russianSpellings[Correction.key(alias), default: []].insert(term)
+                    }
+                }
+                if canSpellRussianAcronym(term) {
+                    let letters = term.compactMap { russianLetterNames[$0] }
+                    let initials = term.map { String($0).lowercased() }
+                    for alias in [initials, letters] where alias.count == term.count {
+                        guard !alias.allSatisfy({ $0.count == 1 && $0.first.map(russianOneLetterWords.contains) == true })
+                        else { continue }
+                        russianSpelledAcronyms[spelledRussianKey(alias.joined(separator: " ")), default: []].insert(term)
+                    }
+                }
+                continue
+            }
             let known = contextualAliases[compact(term)]
             let range = NSRange(term.startIndex..., in: term)
             let version = qwenVersion.firstMatch(in: term, range: range)
@@ -289,6 +357,12 @@ enum CmuxContext {
                     }
                 }
                 let remembered = Set(learnedByRaw[rawKey, default: []].map(\.canonical))
+                if contextual.isEmpty, remembered.isEmpty, hasCyrillic(spoken) {
+                    contextual = russianSpellings[Correction.key(spoken)] ?? []
+                    if start < index {
+                        contextual.formUnion(russianSpelledAcronyms[spelledRussianKey(spoken)] ?? [])
+                    }
+                }
                 if !contextual.isEmpty && !remembered.isEmpty && contextual != remembered { continue }
                 let choices = contextual.union(remembered)
                 guard choices.count == 1, let canonical = choices.first else { continue }
@@ -298,18 +372,26 @@ enum CmuxContext {
                 if before.last.map({ "/._@-`".contains($0) }) == true
                     || after.first.map({ "/_@-`".contains($0) }) == true
                     || (after.first == "." && after.dropFirst().first?.isLetter == true) { continue }
+                func neighbour(at position: Int) -> String? {
+                    guard matches.indices.contains(position) else { return nil }
+                    let other = matches[position].range
+                    let gapStart = position < start ? NSMaxRange(other) : NSMaxRange(span)
+                    let gapEnd = position < start ? span.location : other.location
+                    let gap = original.substring(with: NSRange(location: gapStart, length: gapEnd - gapStart))
+                    guard gap.unicodeScalars.allSatisfy(CharacterSet.whitespaces.contains) else { return nil }
+                    return original.substring(with: other).lowercased()
+                }
                 let cyrillic = hasCyrillic(spoken)
+                if remembered.isEmpty, hasCyrillic(canonical), !isRussianAcronym(canonical),
+                   !canonical.allSatisfy(\.isUppercase), !canonical.contains(where: \.isWhitespace),
+                   contextRussianNames[Correction.key(canonical)] == nil {
+                    // A capitalized word from a window may also be an ordinary noun.
+                    let nameIntroducers = ["компания", "компании", "проект", "проекта", "город", "фонд", "бренд"]
+                    guard spoken.first?.isUppercase == true || neighbour(at: start - 1).map(nameIntroducers.contains) == true
+                    else { continue }
+                }
                 let ambiguousCodex = canonical == "Codex" && ["кодекс", "кодекса"].contains(rawKey)
                 if cyrillic && (ambiguousCodex || canonical == "Docker") {
-                    func neighbour(at position: Int) -> String? {
-                        guard matches.indices.contains(position) else { return nil }
-                        let other = matches[position].range
-                        let gapStart = position < start ? NSMaxRange(other) : NSMaxRange(span)
-                        let gapEnd = position < start ? span.location : other.location
-                        let gap = original.substring(with: NSRange(location: gapStart, length: gapEnd - gapStart))
-                        guard gap.unicodeScalars.allSatisfy(CharacterSet.whitespaces.contains) else { return nil }
-                        return original.substring(with: other).lowercased()
-                    }
                     let previous = neighbour(at: start - 1) ?? ""
                     let next = neighbour(at: index + 1) ?? ""
                     if ambiguousCodex {
@@ -330,7 +412,7 @@ enum CmuxContext {
                 result.replaceCharacters(in: span, with: canonical)
                 // Short everyday homonyms still need the active window. A correction
                 // covering multiple tools is also only valid in its immediate context.
-                let contextOnly = ["API", "Docker", "Tribute"].contains(canonical) || ambiguousCodex
+                let contextOnly = hasCyrillic(canonical) || ["API", "Docker", "Tribute"].contains(canonical) || ambiguousCodex
                     || (canonical == "Claude" && rawKey != "клауде")
                 if !contextual.isEmpty, !nearbyMatch, remembered.isEmpty, isDistinctiveName(canonical), !contextOnly,
                    !canonical.contains(","), rawKey != Correction.key(canonical), rawKey.count >= 5 {
@@ -360,6 +442,22 @@ enum CmuxContext {
 
     private static func compact(_ text: String) -> String {
         text.filter { !$0.isWhitespace }.lowercased()
+    }
+
+    private static func isRussianAcronym(_ text: String) -> Bool {
+        if commonRussianAcronyms.contains(text) { return true }
+        return (2...6).contains(text.count) && text.allSatisfy(\.isUppercase)
+            && !ordinaryRussianCaps.contains(text)
+            && !text.contains(where: russianVowels.contains)
+    }
+
+    private static func canSpellRussianAcronym(_ text: String) -> Bool {
+        (2...3).contains(text.count) && !ordinaryRussianCaps.contains(text)
+            && text.allSatisfy { russianLetterNames[$0] != nil }
+    }
+
+    private static func spelledRussianKey(_ text: String) -> String {
+        Correction.key(text).replacingOccurrences(of: "э", with: "е")
     }
 
     private static func hasCyrillic(_ text: String) -> Bool {

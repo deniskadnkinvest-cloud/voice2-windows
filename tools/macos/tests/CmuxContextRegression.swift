@@ -9,6 +9,37 @@ struct CmuxContextRegression {
         precondition(terms.contains("OpenRouter"))
         precondition(CmuxContext.terms(in: "cmux OpenRouter\n" + String(repeating: "строка\n", count: 120)).isEmpty)
 
+        let russianTerms = CmuxContext.terms(in: "Документы МЧС и ФНС. В обсуждении Роскомнадзор, «Новая Почта» и Алматы.")
+        let russianSpeech = "Сверю эм че эс и эф эн эс в новой почте. Потом роском надзор и алматы."
+        precondition(CmuxContext.apply(russianTerms, to: russianSpeech) ==
+                     "Сверю МЧС и ФНС в новой почте. Потом Роскомнадзор и Алматы.")
+        precondition(CmuxContext.apply(russianTerms, to: "Сверю новая почта.") == "Сверю Новая Почта.")
+        precondition(CmuxContext.apply([], to: russianSpeech) == russianSpeech)
+        precondition(CmuxContext.apply(russianTerms, to: "Сверю /tmp/мчс.") == "Сверю /tmp/мчс.")
+        precondition(CmuxContext.apply(["МЧС", "Мчс"], to: "Это мчс.") == "Это мчс.")
+        let emphasis = CmuxContext.terms(in: "Всё готово. НЕТ, ДА. ОТЧЁТ. Проект Вера.")
+        precondition(CmuxContext.apply(emphasis, to: "Я сказал да и нет. Сделай отчёт. Мне нужна вера.") ==
+                     "Я сказал да и нет. Сделай отчёт. Мне нужна вера.")
+        precondition(CmuxContext.apply(emphasis, to: "Посмотрим проект вера.") == "Посмотрим проект Вера.")
+        precondition(CmuxContext.apply(["Поля"], to: "Идите по ля.") == "Идите по ля.")
+        precondition(CmuxContext.apply(["Playwright", "Плейрайт"], to: "Запусти плейрайт.") ==
+                     "Запусти Playwright.")
+
+        let cyrillicLetters = Array("БВГДЖЗКЛМНПРСТФХЦЧШЩ")
+        let busyRussianWindow = "cmux Playwright\n" + (0..<118).map { index in
+            "В тексте Б\(cyrillicLetters[index / cyrillicLetters.count])\(cyrillicLetters[index % cyrillicLetters.count])"
+        }.joined(separator: "\n")
+        let busyRussianTerms = CmuxContext.terms(in: busyRussianWindow)
+        precondition(busyRussianTerms.contains("Playwright") && busyRussianTerms.count == 98)
+        let before = "Проверим дом и составь новый план."
+        precondition(CmuxContext.apply(CmuxContext.terms(in: "ДОМ. Новый План."), to: before) == before)
+        precondition(CmuxContext.apply(["Всё"], to: "Все уже знают.") == "Все уже знают.")
+        let company = CmuxContext.terms(in: "АО и ИИ")
+        precondition(CmuxContext.apply(company, to: "А о погоде поговорим позже, и и всё.") ==
+                     "А о погоде поговорим позже, и и всё.")
+        let savedName = CmuxContext.Correction(raw: "клауде", canonical: "Claude")
+        precondition(CmuxContext.apply(["Клауде"], to: "Проверь клауде.", learned: [savedName]) == "Проверь Claude.")
+
         let transcript = "Вставить всему и посмотреть. Тени ACR, VoiceTut и open роутер. Через CMO."
         let withAliases = Vocabulary.shared.applyAliases(to: transcript)
         precondition(CmuxContext.apply(terms, to: withAliases) ==

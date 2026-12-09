@@ -1,6 +1,7 @@
 import AVFoundation
 import Darwin
 import Foundation
+import OSLog
 
 /// One local TinyASR process per recording. The audio thread only copies and enqueues samples.
 final class StreamingRecognition: @unchecked Sendable {
@@ -11,7 +12,17 @@ final class StreamingRecognition: @unchecked Sendable {
     private let pendingChunks = DispatchSemaphore(value: 64)
     private let inputLock = NSLock()
     private var acceptingInput = true
-    private var failed = false
+    private var failure: Failure?
+
+    private enum Failure: String {
+        case inputBacklog = "live audio buffer full"
+        case pipeWrite = "audio pipe write failed"
+        case unreadableAudio = "could not feed saved audio"
+        case timeout = "worker timed out"
+        case cancelled = "cancelled"
+    }
+
+    private static let diagnostics = Logger(subsystem: "com.voicetut.local", category: "dictation")
     private var inputClosed = false
     private var result: Task<String?, Never>?
 
@@ -60,6 +71,7 @@ final class StreamingRecognition: @unchecked Sendable {
         do {
             try process.run()
         } catch {
+            Self.diagnostics.error("TinyASR helper failed to launch (code \((error as NSError).code, privacy: .public))")
             return nil
         }
 
@@ -70,7 +82,15 @@ final class StreamingRecognition: @unchecked Sendable {
                 DispatchQueue.global(qos: .userInitiated).async {
                     let bytes = try? reader.readToEnd()
                     worker.waitUntilExit()
-                    continuation.resume(returning: worker.terminationStatus == 0 ? Self.transcript(bytes) : nil)
+                    let status = worker.terminationStatus
+                    guard status == 0 else {
+                        Self.diagnostics.error("TinyASR helper ended with status \(status, privacy: .public)")
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    let text = Self.transcript(bytes)
+                    if text == nil { Self.diagnostics.notice("TinyASR helper produced no usable text") }
+                    continuation.resume(returning: text)
                 }
             }
         }
@@ -82,7 +102,7 @@ final class StreamingRecognition: @unchecked Sendable {
         guard acceptingInput else { return }
         guard pendingChunks.wait(timeout: .now()) == .success else {
             acceptingInput = false
-            failed = true
+            failure = .inputBacklog
             DispatchQueue.global().async { self.stopWorker() }
             return
         }
@@ -94,25 +114,19 @@ final class StreamingRecognition: @unchecked Sendable {
             do {
                 try self.input.fileHandleForWriting.write(contentsOf: bytes)
             } catch {
-                self.inputLock.withLock {
-                    self.acceptingInput = false
-                    self.failed = true
-                }
+                self.markFailure(.pipeWrite)
                 self.closeInput()
             }
         }
     }
 
     func cancel() {
-        inputLock.lock()
-        acceptingInput = false
-        failed = true
-        inputLock.unlock()
+        markFailure(.cancelled)
         stopWorker()
         inputQueue.async { self.closeInput() }
     }
 
-    func finish(recording: URL? = nil) async -> String? {
+    func finish(recording: URL? = nil, timeoutSeconds: TimeInterval = 3) async -> String? {
         inputLock.withLock { acceptingInput = false }
         inputQueue.async {
             defer { self.closeInput() }
@@ -120,11 +134,26 @@ final class StreamingRecognition: @unchecked Sendable {
                 self.feedRecording(recording)
             }
         }
-        let timeout = DispatchWorkItem { [weak self] in self?.stopWorker() }
-        DispatchQueue.global().asyncAfter(deadline: .now() + (recording == nil ? 3 : 90), execute: timeout)
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self, self.process.isRunning else { return }
+            self.markFailure(.timeout)
+            self.stopWorker()
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeoutSeconds, execute: timeout)
         let text = await result?.value
         timeout.cancel()
-        return inputLock.withLock { failed ? nil : text }
+        if let failure = inputLock.withLock({ failure }) {
+            Self.diagnostics.notice("TinyASR interrupted: \(failure.rawValue, privacy: .public)")
+            return nil
+        }
+        return text
+    }
+
+    private func markFailure(_ reason: Failure) {
+        inputLock.withLock {
+            acceptingInput = false
+            if failure == nil { failure = reason }
+        }
     }
 
     // Used if the audio engine could not stream, but the system recorder did
@@ -135,7 +164,7 @@ final class StreamingRecognition: @unchecked Sendable {
             let format = file.processingFormat
             guard format.sampleRate == 16_000, format.channelCount == 1,
                   let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096) else {
-                inputLock.withLock { failed = true }
+                markFailure(.unreadableAudio)
                 return
             }
             while process.isRunning, file.framePosition < file.length {
@@ -145,7 +174,7 @@ final class StreamingRecognition: @unchecked Sendable {
                 try input.fileHandleForWriting.write(contentsOf: bytes)
             }
         } catch {
-            inputLock.withLock { failed = true }
+            markFailure(.unreadableAudio)
             stopWorker()
         }
     }

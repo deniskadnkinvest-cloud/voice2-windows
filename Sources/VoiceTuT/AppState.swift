@@ -69,7 +69,7 @@ final class AppState: ObservableObject {
                 guard let self else { return }
                 if self.processingTask != nil {
                     self.hotkey.invalidateTap()
-                    self.cancelProcessing()
+                    self.cancelProcessing(fromHotkey: true)
                 } else {
                     self.startRecording()
                     if !self.isRecording { self.hotkey.invalidateTap() }
@@ -231,9 +231,10 @@ final class AppState: ObservableObject {
                   !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
-                    self.log("TinyASR не вернул текст · аудио оставлено в папке восстановления")
+                    guard !Task.isCancelled else { return }
+                    self.log("Не удалось распознать речь · проверь папку восстановления")
                     self.diagnostics.error("TinyASR returned no transcription")
-                    Pill.shared.showError("TinyASR не вернул текст")
+                    Pill.shared.showError("Речь не распознана · проверь папку восстановления")
                 }
                 return
             }
@@ -248,13 +249,17 @@ final class AppState: ObservableObject {
         }
     }
 
-    func cancelProcessing() {
+    func cancelProcessing(fromHotkey: Bool = false) {
         guard let processingTask, !processingTask.isCancelled else { return }
         processingTask.cancel()
         processingRecording?.cancelRecognition()
         Pill.shared.showError("Распознавание отменено")
         log("Распознавание отменено · аудио оставлено в папке восстановления")
-        diagnostics.notice("Processing cancelled")
+        if fromHotkey {
+            diagnostics.notice("Processing cancelled by dictation shortcut")
+        } else {
+            diagnostics.notice("Processing cancelled from the menu")
+        }
     }
 
     private func processingDidEnd() {

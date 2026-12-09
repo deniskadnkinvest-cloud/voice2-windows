@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreAudio
+import OSLog
 
 // Stream live audio to TinyASR and keep a recoverable recording until transcription succeeds.
 final class Recorder {
@@ -13,11 +14,27 @@ final class Recorder {
         func cancelRecognition() { session.cancel() }
 
         func transcribe() async -> String? {
-            if let streaming = session.stream { return await streaming.finish() }
-            guard !Task.isCancelled, FileManager.default.isReadableFile(atPath: url.path),
-                  let worker = StreamingRecognition.startIfInstalled() else { return nil }
-            session.setWorker(worker)
-            return await worker.finish(recording: url)
+            guard !Task.isCancelled, !session.isCancelled else { return nil }
+            if let streaming = session.stream {
+                if let text = await streaming.finish() { return text }
+                guard !Task.isCancelled, !session.isCancelled else { return nil }
+                Recorder.diagnostics.notice("Live recognition failed; retrying from the saved audio")
+            }
+            let duration: Double
+            do {
+                let file = try AVAudioFile(forReading: url)
+                duration = Double(file.length) / file.processingFormat.sampleRate
+                guard duration.isFinite, duration > 0 else {
+                    Recorder.diagnostics.error("Saved recording has no audio frames")
+                    return nil
+                }
+            } catch {
+                Recorder.diagnostics.error("Could not open saved audio for recognition")
+                return nil
+            }
+            guard !Task.isCancelled, let worker = session.startFileRecognition() else { return nil }
+            // Allow for long recordings and slower Macs while keeping cancellation available.
+            return await worker.finish(recording: url, timeoutSeconds: max(90, 60 + 4 * duration))
         }
 
         func waitUntilFinalized() async -> Bool {
@@ -32,6 +49,8 @@ final class Recorder {
 
     }
 
+    private static let diagnostics = Logger(subsystem: "com.voicetut.local", category: "dictation")
+
     static var recoveryDirectory: URL {
         URL.applicationSupportDirectory.appendingPathComponent("VoiceTuT/Recovery", isDirectory: true)
     }
@@ -45,6 +64,7 @@ final class Recorder {
         private var worker: StreamingRecognition?
         private var cancelled = false
         var stream: StreamingRecognition? { lock.withLock { worker } }
+        var isCancelled: Bool { lock.withLock { cancelled } }
 
         func setWorker(_ worker: StreamingRecognition?) {
             let shouldCancel = lock.withLock {
@@ -52,6 +72,14 @@ final class Recorder {
                 return cancelled
             }
             if shouldCancel { worker?.cancel() }
+        }
+
+        func startFileRecognition() -> StreamingRecognition? {
+            lock.withLock {
+                guard !cancelled, !Task.isCancelled, let newWorker = StreamingRecognition.startIfInstalled() else { return nil }
+                worker = newWorker
+                return newWorker
+            }
         }
 
         func cancel() {
@@ -118,7 +146,11 @@ final class Recorder {
             }
             streaming?.cancel()
             session.setWorker(nil)
-            guard let recorder = startLegacy(url: url) else { return }
+            guard let recorder = startLegacy(url: url) else {
+                Self.diagnostics.error("Audio capture failed to start on both recording paths")
+                return
+            }
+            Self.diagnostics.notice("Audio capture started using the system recorder")
             legacyRecorder = recorder
             let timer = DispatchSource.makeTimerSource(queue: audioQueue)
             timer.schedule(deadline: .now(), repeating: .milliseconds(100))
@@ -177,7 +209,7 @@ final class Recorder {
                 commonFormat: .pcmFormatFloat32, interleaved: false
             )
         } catch {
-            print("[Recorder] AVAudioFile failed: \(error)")
+            Self.diagnostics.error("Could not open recording file (code \((error as NSError).code, privacy: .public))")
             return false
         }
 
@@ -192,14 +224,15 @@ final class Recorder {
         do {
             try engine.start()
         } catch {
-            print("[Recorder] engine.start failed: \(error)")
+            let code = (error as NSError).code
+            Self.diagnostics.error("Streaming audio capture failed to start (code \(code, privacy: .public))")
             input.removeTap(onBus: 0)
             self.converter = nil
             self.audioFile = nil
             return false
         }
         self.engine = engine
-        print("[Recorder] Engine started")
+        Self.diagnostics.notice("Audio capture started using the streaming engine")
         return true
     }
 
@@ -248,7 +281,7 @@ final class Recorder {
             r.isMeteringEnabled = true
             return r.record() ? r : nil
         } catch {
-            print("[Recorder] legacy failed: \(error)")
+            Self.diagnostics.error("System recorder failed to start (code \((error as NSError).code, privacy: .public))")
             return nil
         }
     }

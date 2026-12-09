@@ -493,17 +493,26 @@ struct MainView: View {
                 .foregroundColor(.secondary)
                 .frame(width: 36, alignment: .leading)
             if let audio = entry.audioURL {
-                let processing = app.processingHistoryID == entry.id
-                let available = FileManager.default.isReadableFile(atPath: audio.path)
-                Text(processing ? "Распознаём речь…" : available ? "Речь не распознана" : "Аудиофайл недоступен")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                if app.processingHistoryID == entry.id {
+                    HStack(spacing: 7) {
+                        ProgressView().controlSize(.small)
+                        Text("Распознаём речь…").font(.system(size: 11, weight: .semibold))
+                    }
+                    .foregroundStyle(PlanetTheme.accent)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                if !processing && available {
-                    Button("Распознать повторно") { app.retryHistory(entry.id) }
-                        .buttonStyle(.borderless)
+                } else {
+                    let hasFile = FileManager.default.isReadableFile(atPath: audio.path)
+                    let empty = app.emptyHistoryAudio.contains(entry.id)
+                    Text(!hasFile ? "Аудиофайл недоступен" : empty ? "В записи нет звука" : "Речь не распознана")
                         .font(.system(size: 11))
-                        .disabled(!app.canRetryHistory)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if hasFile && !empty {
+                        Button("Распознать повторно") { app.retryHistory(entry.id) }
+                            .buttonStyle(.borderless)
+                            .font(.system(size: 11))
+                            .disabled(!app.canRetryHistory)
+                    }
                 }
             } else {
                 Text(entry.text)

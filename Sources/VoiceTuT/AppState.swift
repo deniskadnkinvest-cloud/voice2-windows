@@ -32,6 +32,7 @@ final class AppState: ObservableObject {
     @Published var history: [HistoryEntry] = []
     @Published var inFlightCount: Int = 0
     @Published private(set) var processingHistoryID: UUID?
+    @Published private(set) var emptyHistoryAudio: Set<UUID> = []
 
     private let diagnostics = Logger(subsystem: "com.voicetut.local", category: "dictation")
     private var processingTask: Task<Void, Never>?
@@ -91,6 +92,11 @@ final class AppState: ObservableObject {
 
         loadHistory()
         importRecoveryHistory()
+        emptyHistoryAudio = Set(history.compactMap { entry in
+            guard let audio = entry.audioURL, FileManager.default.isReadableFile(atPath: audio.path),
+                  !Recorder.hasAudioFrames(at: audio) else { return nil }
+            return entry.id
+        })
 
         // Synchronous checks — run before SwiftUI renders the first frame
         // so badges are correct on launch without any flicker.
@@ -146,7 +152,14 @@ final class AppState: ObservableObject {
             log("Файлы TinyASR отсутствуют. Переустанови VoiceTuT из образа приложения.")
             return
         }
-        guard recorder.start(device: { self.resolveInputDevice() }) else {
+        let gen = generation
+        guard recorder.start(device: { self.resolveInputDevice() }, onCaptureFailure: { [weak self] in
+            Task { @MainActor in
+                guard let self, self.generation == gen, self.isRecording else { return }
+                self.stopRecording()
+                self.hotkey.resetAfterCaptureFailure()
+            }
+        }) else {
             Pill.shared.showError("Ошибка аудио")
             log("❌ Не удалось запустить запись")
             return
@@ -216,7 +229,7 @@ final class AppState: ObservableObject {
     var canRetryHistory: Bool { !isRecording && processingTask == nil }
 
     func retryHistory(_ id: UUID) {
-        guard canRetryHistory, let entry = history.first(where: { $0.id == id }),
+        guard canRetryHistory, !emptyHistoryAudio.contains(id), let entry = history.first(where: { $0.id == id }),
               let audio = entry.audioURL, FileManager.default.isReadableFile(atPath: audio.path) else { return }
         Pill.shared.showTranscribing()
         log("Повторное распознавание из истории")
@@ -258,11 +271,21 @@ final class AppState: ObservableObject {
             guard let raw = await recording.transcribe(),
                   !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 guard !Task.isCancelled else { return }
+                let hasAudio = Recorder.hasAudioFrames(at: recording.url)
                 await MainActor.run {
                     guard !Task.isCancelled else { return }
-                    self.log("Не удалось распознать речь · повтор доступен в истории")
-                    self.diagnostics.error("TinyASR returned no transcription")
-                    Pill.shared.showError("Речь не распознана · проверь историю")
+                    if hasAudio {
+                        self.log("Не удалось распознать речь · повтор доступен в истории")
+                        self.diagnostics.error("TinyASR returned no transcription")
+                        Pill.shared.showError("Речь не распознана · проверь историю")
+                    } else {
+                        if FileManager.default.isReadableFile(atPath: recording.url.path) {
+                            self.emptyHistoryAudio.insert(historyID)
+                        }
+                        self.log("В файле записи нет звука")
+                        self.diagnostics.error("Capture ended with no audio frames")
+                        Pill.shared.showError("В файле записи нет звука")
+                    }
                 }
                 return
             }

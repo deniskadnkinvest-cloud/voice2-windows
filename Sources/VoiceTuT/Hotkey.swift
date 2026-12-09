@@ -245,6 +245,12 @@ final class Hotkey {
         }
     }
 
+    func resetAfterCaptureFailure() {
+        invalidateTap()
+        handsFree = false
+        ignoreNextUp = false
+    }
+
     func invalidateTap() {
         lastDownTime = 0
         pendingRelease?.cancel()

@@ -49,6 +49,11 @@ final class Recorder {
 
     }
 
+    static func hasAudioFrames(at url: URL) -> Bool {
+        guard let file = try? AVAudioFile(forReading: url) else { return false }
+        return file.length > 0
+    }
+
     private static let diagnostics = Logger(subsystem: "com.voicetut.local", category: "dictation")
 
     static var recoveryDirectory: URL {
@@ -102,8 +107,64 @@ final class Recorder {
 
     // AVAudioEngine path
     private var engine: AVAudioEngine?
-    private var audioFile: AVAudioFile?
-    private var converter: AVAudioConverter?
+    private var engineCapture: EngineCapture?
+
+    private final class EngineCapture {
+        private let lock = NSLock()
+        private var file: AVAudioFile?
+        private var converter: AVAudioConverter?
+        private var hasReceivedAudio = false
+        private var reportedWriteError = false
+
+        init(file: AVAudioFile) { self.file = file }
+
+        func close(onlyIfEmpty: Bool = false) -> Bool {
+            lock.withLock {
+                if onlyIfEmpty && hasReceivedAudio { return false }
+                file = nil
+                converter = nil
+                return true
+            }
+        }
+
+        func append(_ buffer: AVAudioPCMBuffer, output: AVAudioFormat,
+                    recognition: StreamingRecognition?, meter: PeakMeter) {
+            lock.withLock {
+                guard let file, buffer.format.sampleRate > 0 else { return }
+                if converter?.inputFormat != buffer.format {
+                    converter = AVAudioConverter(from: buffer.format, to: output)
+                }
+                guard let converter else { return }
+                let ratio = output.sampleRate / buffer.format.sampleRate
+                let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 1024)
+                guard let converted = AVAudioPCMBuffer(pcmFormat: output, frameCapacity: capacity) else { return }
+                var consumed = false
+                let status = converter.convert(to: converted, error: nil) { _, inputStatus in
+                    if consumed { inputStatus.pointee = .noDataNow; return nil }
+                    consumed = true
+                    inputStatus.pointee = .haveData
+                    return buffer
+                }
+                guard status != .error, converted.frameLength > 0,
+                      let samples = converted.floatChannelData?[0] else { return }
+                hasReceivedAudio = true
+                do {
+                    try file.write(from: converted)
+                } catch {
+                    if !reportedWriteError {
+                        reportedWriteError = true
+                        Recorder.diagnostics.error("Could not write captured audio (code \((error as NSError).code, privacy: .public))")
+                    }
+                }
+
+                let count = Int(converted.frameLength)
+                var maximum: Float = 0
+                for index in 0..<count { maximum = max(maximum, abs(samples[index])) }
+                meter.update(maximum > 0 ? 20 * log10(maximum) : -160)
+                recognition?.append(samples, count: count)
+            }
+        }
+    }
 
     // Fallback / default path
     private var legacyRecorder: AVAudioRecorder?
@@ -123,7 +184,8 @@ final class Recorder {
     private var meter = PeakMeter()
 
     /// A nil device uses the system microphone.
-    func start(device: @escaping @Sendable () -> (AudioDeviceID?, String)) -> Bool {
+    func start(device: @escaping @Sendable () -> (AudioDeviceID?, String),
+               onCaptureFailure: @escaping @Sendable () -> Void) -> Bool {
         guard !isFinalizing else { return false }
         let directory = Self.recoveryDirectory
         do {
@@ -146,25 +208,21 @@ final class Recorder {
             session.setWorker(streaming)
             if (deviceID != nil || streaming != nil),
                startEngine(url: url, deviceID: deviceID, recognition: streaming, meter: meter) {
+                let startedCapture = engineCapture
+                audioQueue.asyncAfter(deadline: .now() + 1.5) { [self] in
+                    guard let capture = startedCapture, engineCapture === capture,
+                          capture.close(onlyIfEmpty: true) else { return }
+                    Self.diagnostics.error("Streaming audio capture delivered no frames; switching to the system recorder")
+                    stopEngine()
+                    streaming?.cancel()
+                    session.setWorker(nil)
+                    startSystemRecorder(url: url, meter: meter, onFailure: onCaptureFailure)
+                }
                 return
             }
             streaming?.cancel()
             session.setWorker(nil)
-            guard let recorder = startLegacy(url: url) else {
-                Self.diagnostics.error("Audio capture failed to start on both recording paths")
-                return
-            }
-            Self.diagnostics.notice("Audio capture started using the system recorder")
-            legacyRecorder = recorder
-            let timer = DispatchSource.makeTimerSource(queue: audioQueue)
-            timer.schedule(deadline: .now(), repeating: .milliseconds(100))
-            timer.setEventHandler { [weak recorder] in
-                guard let recorder else { return }
-                recorder.updateMeters()
-                meter.update(recorder.peakPower(forChannel: 0))
-            }
-            fallbackMeter = timer
-            timer.resume()
+            startSystemRecorder(url: url, meter: meter, onFailure: onCaptureFailure)
         }
         return true
     }
@@ -187,16 +245,11 @@ final class Recorder {
             if st != noErr { print("[Recorder] setDevice failed: \(st)") }
         }
 
-        let inFormat = input.outputFormat(forBus: 0)
-        guard inFormat.channelCount > 0, inFormat.sampleRate > 0 else {
-            print("[Recorder] invalid input format")
-            return false
-        }
-        guard let outFormat = AVAudioFormat(
+        let hardwareFormat = input.inputFormat(forBus: 0)
+        guard hardwareFormat.sampleRate > 0, hardwareFormat.channelCount > 0,
+              let outFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false
-        ), let conv = AVAudioConverter(from: inFormat, to: outFormat) else {
-            return false
-        }
+        ) else { return false }
 
         let fileSettings: [String: Any] = [
             AVFormatIDKey: Int(kAudioFormatLinearPCM),
@@ -217,11 +270,10 @@ final class Recorder {
             return false
         }
 
-        self.converter = conv
-        self.audioFile = file
-
-        input.installTap(onBus: 0, bufferSize: 4096, format: inFormat) { [weak self] buffer, _ in
-            self?.processTapBuffer(buffer, inFormat: inFormat, outFormat: outFormat, recognition: recognition, meter: meter)
+        let capture = EngineCapture(file: file)
+        // Negotiate with the current hardware. The callback uses the format of each delivered buffer.
+        input.installTap(onBus: 0, bufferSize: 4096, format: nil) { buffer, _ in
+            capture.append(buffer, output: outFormat, recognition: recognition, meter: meter)
         }
 
         engine.prepare()
@@ -231,45 +283,50 @@ final class Recorder {
             let code = (error as NSError).code
             Self.diagnostics.error("Streaming audio capture failed to start (code \(code, privacy: .public))")
             input.removeTap(onBus: 0)
-            self.converter = nil
-            self.audioFile = nil
+            _ = capture.close()
             return false
         }
         self.engine = engine
+        self.engineCapture = capture
         Self.diagnostics.notice("Audio capture started using the streaming engine")
         return true
     }
 
-    private func processTapBuffer(
-        _ buffer: AVAudioPCMBuffer, inFormat: AVAudioFormat, outFormat: AVAudioFormat,
-        recognition: StreamingRecognition?, meter: PeakMeter
-    ) {
-        guard let conv = converter, let file = audioFile else { return }
-        let ratio = outFormat.sampleRate / inFormat.sampleRate
-        let cap = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 1024)
-        guard let outBuf = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: cap) else { return }
-
-        var consumed = false
-        var err: NSError?
-        let status = conv.convert(to: outBuf, error: &err) { _, inStatus in
-            if consumed { inStatus.pointee = .noDataNow; return nil }
-            consumed = true; inStatus.pointee = .haveData; return buffer
+    private func stopEngine() {
+        if let engine {
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
         }
-        guard status != .error, outBuf.frameLength > 0 else { return }
-
-        if let ch = outBuf.floatChannelData {
-            let n = Int(outBuf.frameLength)
-            var maxAbs: Float = 0
-            let p = ch[0]
-            for i in 0..<n { let v = abs(p[i]); if v > maxAbs { maxAbs = v } }
-            let db = maxAbs > 0 ? 20 * log10(maxAbs) : -160
-            meter.update(db)
-            recognition?.append(p, count: n)
-        }
-        try? file.write(from: outBuf)
+        engine = nil
+        _ = engineCapture?.close()
+        engineCapture = nil
     }
 
     // MARK: - Default AVAudioRecorder path
+
+    private func startSystemRecorder(url: URL, meter: PeakMeter, onFailure: () -> Void) {
+        if FileManager.default.fileExists(atPath: url.path), Self.hasAudioFrames(at: url) {
+            Self.diagnostics.notice("Preserving partial audio instead of restarting capture")
+            onFailure()
+            return
+        }
+        guard let recorder = startLegacy(url: url) else {
+            Self.diagnostics.error("Audio capture failed to start on both recording paths")
+            onFailure()
+            return
+        }
+        Self.diagnostics.notice("Audio capture started using the system recorder")
+        legacyRecorder = recorder
+        let timer = DispatchSource.makeTimerSource(queue: audioQueue)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(100))
+        timer.setEventHandler { [weak recorder] in
+            guard let recorder else { return }
+            recorder.updateMeters()
+            meter.update(recorder.peakPower(forChannel: 0))
+        }
+        fallbackMeter = timer
+        timer.resume()
+    }
 
     private func startLegacy(url: URL) -> AVAudioRecorder? {
         let settings: [String: Any] = [
@@ -301,13 +358,7 @@ final class Recorder {
         finalized.enter()
         audioQueue.async { [self] in
             defer { finalized.leave() }
-            if let engine {
-                engine.inputNode.removeTap(onBus: 0)
-                engine.stop()
-            }
-            engine = nil
-            converter = nil
-            audioFile = nil
+            stopEngine()
             fallbackMeter?.cancel()
             fallbackMeter = nil
             if let legacyRecorder {

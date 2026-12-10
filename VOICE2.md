@@ -3,6 +3,17 @@
 Локальное приложение для голосового ввода на macOS. Аналог Wispr Flow, без облака, без подписки.
 Whisper работает прямо на устройстве через Metal GPU (Apple Silicon).
 
+## Фоновая сверка в VoiceTuT для Mac
+
+В настройках есть «Сверять диктовки с Whisper». Чтобы включить её на новом Mac, установите
+`whisper-cli` через `brew install whisper-cpp` и положите модель
+`ggml-large-v3-turbo.bin` в `~/Library/Application Support/VoiceTuT/models/`.
+Папку можно открыть из настроек VoiceTuT. [Модель Whisper на Hugging Face](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-large-v3-turbo.bin)
+
+VoiceTuT запускает сверку после вставки, когда приложение свободно. Аудио и результат
+обрабатываются на Mac. В истории кнопка «!» открывает возможные расхождения. Принятые
+правки сохраняются в истории. Исходное аудио удаляется после успешной сверки.
+
 ---
 
 ## Что умеет

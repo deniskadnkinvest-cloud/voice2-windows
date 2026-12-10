@@ -3,30 +3,35 @@ import SwiftUI
 
 struct WhisperReviewSettings: View {
     @AppStorage(WhisperReviewRuntime.enabledKey) private var enabled = true
+    @ObservedObject private var download = WhisperModelDownload.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Toggle("Сверять диктовки с Whisper", isOn: $enabled)
+            Toggle("Перепроверять диктовки с Whisper", isOn: $enabled)
                 .toggleStyle(.checkbox)
                 .onChange(of: enabled) { AppState.shared.whisperReviewSettingChanged() }
-            Text("Проверка идёт на Mac после вставки. При новой диктовке проверка приостанавливается.")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-            if !enabled {
-                Text("Отложенные записи останутся в очереди до повторного включения сверки.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-            } else if WhisperReviewRuntime.installed == nil {
-                Text("Для сверки нужны установленный whisper-cli и модель large-v3-turbo в папке моделей VoiceTuT.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                Button("Открыть папку моделей") {
-                    let folder = WhisperReviewRuntime.modelDirectory
-                    try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                    NSWorkspace.shared.open(folder)
+            Group {
+                Text("Whisper Large v3 Turbo проверяет запись на Mac после вставки. Модель занимает 1,6 ГБ и загружается один раз.")
+                if !enabled {
+                    Text("Отложенные записи останутся в очереди до повторного включения проверки.")
+                } else if download.isVerifying {
+                    Text("Проверяем файл модели Whisper…")
+                } else if download.isDownloading {
+                    HStack {
+                        ProgressView().controlSize(.small)
+                        Text("Загружаем модель Whisper…")
+                    }
+                } else if let error = download.errorMessage {
+                    Text(error)
+                    Button("Повторить загрузку") { AppState.shared.whisperReviewSettingChanged() }
+                        .buttonStyle(.borderless)
                 }
-                .buttonStyle(.borderless)
+                if enabled, WhisperReviewRuntime.executableURL == nil {
+                    Text("Для запуска Whisper нужен whisper.cpp. Установи его командой brew install whisper-cpp.")
+                }
             }
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
         }
     }
 }

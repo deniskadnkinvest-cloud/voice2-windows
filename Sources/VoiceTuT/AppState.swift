@@ -105,7 +105,7 @@ final class AppState: ObservableObject {
             return entry.id
         })
 
-        scheduleWhisperReview()
+        whisperReviewSettingChanged()
 
         // Synchronous checks — run before SwiftUI renders the first frame
         // so badges are correct on launch without any flicker.
@@ -614,7 +614,11 @@ final class AppState: ObservableObject {
     }
 
     func whisperReviewSettingChanged() {
-        if WhisperReviewRuntime.isEnabled {
+        let enabled = WhisperReviewRuntime.isEnabled
+        WhisperModelDownload.shared.update(enabled: enabled) { [weak self] in
+            self?.scheduleWhisperReview()
+        }
+        if enabled {
             scheduleWhisperReview()
         } else {
             whisperReviewTask?.cancel()
@@ -623,7 +627,7 @@ final class AppState: ObservableObject {
 
     private func scheduleWhisperReview() {
         guard whisperReviewTask == nil, canRetryHistory, WhisperReviewRuntime.isEnabled,
-              let runtime = WhisperReviewRuntime.installed,
+              WhisperModelDownload.shared.isReady, let runtime = WhisperReviewRuntime.installed,
               let entry = history.last(where: { $0.whisperAudio != nil && $0.whisperReviewFailed != true }),
               let audio = entry.whisperAudioURL else { return }
 

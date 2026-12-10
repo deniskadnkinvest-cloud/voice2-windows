@@ -11,9 +11,9 @@
     <key>CFBundleIconFile</key>
     <string>VoiceTuT.icns</string>
     <key>CFBundleVersion</key>
-    <string>12</string>
+    <string>13</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.1.10</string>
+    <string>2.1.11</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>VoiceTuT needs microphone access to transcribe your speech.</string>
     <key>NSAccessibilityUsageDescription</key>

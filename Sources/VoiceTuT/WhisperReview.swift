@@ -113,6 +113,7 @@ struct WhisperReviewRuntime: Sendable {
     static let enabledKey = "v2.whisperReview.enabled"
     static let modelDirectory = URL.applicationSupportDirectory.appendingPathComponent("VoiceTuT/models", isDirectory: true)
     static let modelURL = modelDirectory.appendingPathComponent("ggml-large-v3-turbo.bin")
+    static let modelBytes = 1_624_555_275
 
     let executable: URL
     let model: URL
@@ -121,11 +122,19 @@ struct WhisperReviewRuntime: Sendable {
         UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true
     }
 
-    static var installed: Self? {
+    static var hasModel: Bool {
+        FileManager.default.isReadableFile(atPath: modelURL.path)
+            && (try? modelURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) == modelBytes
+    }
+
+    static var executableURL: URL? {
         let candidates = [URL(fileURLWithPath: "/opt/homebrew/bin/whisper-cli"),
                           URL(fileURLWithPath: "/usr/local/bin/whisper-cli")]
-        guard let executable = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }),
-              FileManager.default.isReadableFile(atPath: modelURL.path) else { return nil }
+        return candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0.path) })
+    }
+
+    static var installed: Self? {
+        guard let executable = executableURL, hasModel else { return nil }
         return Self(executable: executable, model: modelURL)
     }
 }

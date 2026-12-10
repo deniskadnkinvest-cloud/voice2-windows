@@ -5,10 +5,10 @@ Whisper работает прямо на устройстве через Metal G
 
 ## Фоновая сверка в VoiceTuT для Mac
 
-В настройках есть «Сверять диктовки с Whisper». Чтобы включить её на новом Mac, установите
-`whisper-cli` через `brew install whisper-cpp` и положите модель
-`ggml-large-v3-turbo.bin` в `~/Library/Application Support/VoiceTuT/models/`.
-Папку можно открыть из настроек VoiceTuT. [Модель Whisper на Hugging Face](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-large-v3-turbo.bin)
+«Перепроверять диктовки с Whisper» включено по умолчанию. Если модели ещё нет,
+приложение загружает только [Whisper Large v3 Turbo](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-large-v3-turbo.bin) (1,6 ГБ) и проверяет её перед сохранением.
+На новом Mac установите программу запуска командой `brew install whisper-cpp`.
+Аудио и текст остаются на компьютере.
 
 VoiceTuT запускает сверку после вставки, когда приложение свободно. Аудио и результат
 обрабатываются на Mac. В истории кнопка «!» открывает возможные расхождения. Принятые

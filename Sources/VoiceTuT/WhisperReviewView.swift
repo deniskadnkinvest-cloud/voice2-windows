@@ -46,9 +46,16 @@ struct WhisperReviewSheet: View {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Возможные расхождения")
                     .font(.title3.weight(.semibold))
-                Text("Whisper мог услышать фрагменты иначе. Выбери только те правки, которые хочешь сохранить в истории.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 5) {
+                    let tinyASR = Text("TinyASR").fontWeight(.semibold).foregroundColor(.orange)
+                    let whisper = Text("[Whisper]").fontWeight(.semibold).foregroundColor(PlanetTheme.accent)
+                    Text("\(tinyASR) — оранжевые фрагменты текста из истории")
+                    Text("\(whisper) — вариант перепроверки в квадратных скобках")
+                    Text("Отметь правки, которые хочешь сохранить в истории.")
+                        .foregroundStyle(.secondary)
+                }
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
                         Text(preview(comparison))
@@ -66,13 +73,13 @@ struct WhisperReviewSheet: View {
                                 HStack(alignment: .top, spacing: 8) {
                                     if suggestion.isEmpty {
                                         VStack(alignment: .leading, spacing: 3) {
-                                            Text(text).foregroundStyle(.secondary)
+                                            Text(text).foregroundStyle(.orange)
                                             Text("Whisper не услышал этот фрагмент")
                                         }
                                     } else {
                                         Toggle(isOn: selection(for: index)) {
                                             VStack(alignment: .leading, spacing: 3) {
-                                                if !text.isEmpty { Text(text).foregroundStyle(.secondary) }
+                                                if !text.isEmpty { Text(text).foregroundStyle(.orange) }
                                                 Text(suggestion).foregroundStyle(PlanetTheme.accent)
                                             }
                                         }

@@ -8,10 +8,12 @@
     <string>VoiceTuT</string>
     <key>CFBundleIdentifier</key>
     <string>com.voicetut.local</string>
+    <key>CFBundleIconFile</key>
+    <string>VoiceTuT.icns</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>12</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.0</string>
+    <string>2.1.10</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>VoiceTuT needs microphone access to transcribe your speech.</string>
     <key>NSAccessibilityUsageDescription</key>

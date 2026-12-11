@@ -1,33 +1,26 @@
 import Cocoa
 
 // Primary injection method: clipboard + Cmd+V.
-// Works in every app without Accessibility permission.
 // After paste the transcribed text stays in clipboard so the user can Cmd+V manually.
 
 enum Injector {
-    static func paste(_ text: String) {
-        // Write text to clipboard immediately.
-        writeClipboard(text)
+    @MainActor static func paste(_ text: String, canPaste: @MainActor () async -> Bool) async -> Bool {
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        guard !Task.isCancelled, await canPaste(), !Task.isCancelled,
+              CGPreflightPostEventAccess() else { return false }
+        copy(text)
 
-        // Re-write right before sending Cmd+V to survive any race where the
-        // target app or system briefly overwrites the pasteboard during activation.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-            writeClipboard(text)
-
-            let src = CGEventSource(stateID: .hidSystemState)
-            func key(_ code: CGKeyCode, down: Bool) {
-                let e = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: down)
-                e?.flags = .maskCommand
-                e?.post(tap: .cghidEventTap)
-            }
-            key(0x09, down: true)   // Cmd+V down
-            key(0x09, down: false)  // Cmd+V up
-
-            print("[Injector] Pasted \(text.count) chars")
-        }
+        let src = CGEventSource(stateID: .hidSystemState)
+        guard let down = CGEvent(keyboardEventSource: src, virtualKey: 0x09, keyDown: true),
+              let up = CGEvent(keyboardEventSource: src, virtualKey: 0x09, keyDown: false) else { return false }
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+        return true
     }
 
-    private static func writeClipboard(_ text: String) {
+    @MainActor static func copy(_ text: String) {
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(text, forType: .string)

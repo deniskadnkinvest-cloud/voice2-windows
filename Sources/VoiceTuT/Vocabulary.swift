@@ -4,6 +4,8 @@ struct VocabularyTerm: Identifiable, Codable, Equatable {
     var id = UUID()
     var canonical: String
     var aliases: [String]
+    var contextAliases: [String]?
+    var learnedFromContext: Bool?
 
     init(id: UUID = UUID(), canonical: String, aliases: [String] = []) {
         self.id = id
@@ -24,6 +26,22 @@ struct VocabularyCandidate: Identifiable, Codable, Equatable {
 @MainActor
 final class Vocabulary: ObservableObject {
     static let shared = Vocabulary()
+    static let contextLearningKey = "v2.vocabulary.learnFromContext"
+
+    private struct Observation: Codable {
+        var canonical: String
+        var count: Int
+        var updated: Date
+    }
+    private let defaults: UserDefaults
+    private let observationsKey = "v2.vocabulary.contextObservations"
+    private var observations: [String: Observation] = [:]
+
+    var contextAliases: [CmuxContext.Correction] {
+        terms.flatMap { term in
+            (term.contextAliases ?? []).map { .init(raw: $0, canonical: term.canonical) }
+        }
+    }
 
     @Published var terms: [VocabularyTerm] = [] {
         didSet { save() }
@@ -33,16 +51,31 @@ final class Vocabulary: ObservableObject {
         didSet { saveCandidates() }
     }
 
+    private static let productTerms: [(String, String)] = [
+        ("войс тут", "VoiceTuT"), ("войстут", "VoiceTuT"), ("воистут", "VoiceTuT"), ("VoiceTuT", "VoiceTuT"),
+        ("виспер", "Whisper"), ("уиспер", "Whisper"), ("Whisper", "Whisper"),
+        ("тайни аср", "TinyASR"), ("тини аср", "TinyASR"),
+        ("тайниаср", "TinyASR"), ("тиниаср", "TinyASR"),
+        ("тени ACR", "TinyASR"), ("тини ACR", "TinyASR"), ("tinyACR", "TinyASR"),
+        ("тени АСР", "TinyASR"), ("тайни АСР", "TinyASR"),
+        ("тайни эй эс ар", "TinyASR"), ("тини эй эс ар", "TinyASR"), ("TinyASR", "TinyASR")
+    ]
+
     private let storageKey = "v2.vocabulary"
     private let candidatesKey = "v2.vocabulary.candidates"
 
-    private init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         load()
         loadCandidates()
+        if let data = defaults.data(forKey: observationsKey),
+           let saved = try? JSONDecoder().decode([String: Observation].self, from: data) {
+            observations = saved
+        }
     }
 
     private func load() {
-        guard let data = UserDefaults.standard.data(forKey: storageKey),
+        guard let data = defaults.data(forKey: storageKey),
               let decoded = try? JSONDecoder().decode([VocabularyTerm].self, from: data)
         else { return }
         terms = decoded
@@ -50,11 +83,11 @@ final class Vocabulary: ObservableObject {
 
     private func save() {
         guard let data = try? JSONEncoder().encode(terms) else { return }
-        UserDefaults.standard.set(data, forKey: storageKey)
+        defaults.set(data, forKey: storageKey)
     }
 
     private func loadCandidates() {
-        guard let data = UserDefaults.standard.data(forKey: candidatesKey),
+        guard let data = defaults.data(forKey: candidatesKey),
               let decoded = try? JSONDecoder().decode([VocabularyCandidate].self, from: data)
         else { return }
         candidates = decoded
@@ -62,7 +95,7 @@ final class Vocabulary: ObservableObject {
 
     private func saveCandidates() {
         guard let data = try? JSONEncoder().encode(candidates) else { return }
-        UserDefaults.standard.set(data, forKey: candidatesKey)
+        defaults.set(data, forKey: candidatesKey)
     }
 
     func add(canonical: String, aliases: [String] = []) {
@@ -75,13 +108,57 @@ final class Vocabulary: ObservableObject {
     }
 
     func remove(_ term: VocabularyTerm) {
+        for alias in term.contextAliases ?? [] {
+            observations[CmuxContext.Correction.key(alias)] = Observation(canonical: term.canonical, count: -1, updated: Date())
+        }
         terms.removeAll { $0.id == term.id }
+        saveObservations()
     }
 
-    // Whisper initial prompt — comma-separated list of canonical forms.
-    // whisper.cpp uses this as decoder context so it leans toward these spellings.
-    func whisperPrompt() -> String {
-        terms.map { $0.canonical }.joined(separator: ", ")
+    @discardableResult
+    func observeContext(_ corrections: Set<CmuxContext.Correction>) -> Int {
+        guard defaults.object(forKey: Self.contextLearningKey) as? Bool != false, !corrections.isEmpty else { return 0 }
+        let now = Date()
+        observations = observations.filter { now.timeIntervalSince($0.value.updated) < 30 * 86_400 }
+        let groups = Dictionary(grouping: corrections) { CmuxContext.Correction.key($0.raw) }
+        let existing = terms.flatMap { [$0.canonical] + $0.aliases + ($0.contextAliases ?? []) }
+        let reserved = Set((existing + Self.productTerms.map(\.0)).map(CmuxContext.Correction.key))
+        var added = 0
+        for (raw, sightings) in groups where !reserved.contains(raw) {
+            guard observations[raw]?.count != -1 else { continue }
+            let names = Set(sightings.map(\.canonical))
+            guard names.count == 1, let canonical = names.first,
+                  observations[raw].map({ $0.canonical == canonical }) != false else {
+                observations[raw] = Observation(canonical: "", count: -1, updated: now)
+                continue
+            }
+            let count = (observations[raw]?.count ?? 0) + 1
+            if count >= 3 {
+                if let index = terms.firstIndex(where: { $0.canonical.caseInsensitiveCompare(canonical) == .orderedSame }) {
+                    terms[index].contextAliases = (terms[index].contextAliases ?? []) + [raw]
+                } else {
+                    var term = VocabularyTerm(canonical: canonical)
+                    term.contextAliases = [raw]
+                    term.learnedFromContext = true
+                    terms.insert(term, at: 0)
+                }
+                observations.removeValue(forKey: raw)
+                added += 1
+            } else {
+                observations[raw] = Observation(canonical: canonical, count: count, updated: now)
+            }
+        }
+        saveObservations()
+        return added
+    }
+
+    private func saveObservations() {
+        if observations.count > 256 {
+            let recent = observations.sorted { $0.value.updated > $1.value.updated }.prefix(256)
+            observations = Dictionary(uniqueKeysWithValues: recent.map { ($0.key, $0.value) })
+        }
+        guard let data = try? JSONEncoder().encode(observations) else { return }
+        defaults.set(data, forKey: observationsKey)
     }
 
     // Post-processing: replace any alias occurrence with the canonical form.
@@ -93,29 +170,23 @@ final class Vocabulary: ObservableObject {
             term.aliases.map { ($0, term.canonical) }
         }.sorted { $0.0.count > $1.0.count }
 
-        for (alias, canonical) in pairs {
+        for (alias, canonical) in pairs + Self.productTerms {
             out = replaceWholeWord(in: out, find: alias, with: canonical)
         }
         return out
     }
 
-    // Record a candidate discovered by the polisher.
-    // If the canonical already exists in `terms` — merge the raw form into its aliases.
-    // Otherwise increment an existing candidate's counter (or create a new one).
+    // Local suggestions and history edits wait for explicit approval.
     func recordCandidate(canonical: String, raw: String) {
         let c = canonical.trimmingCharacters(in: .whitespacesAndNewlines)
         let r = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !c.isEmpty else { return }
-
-        // Already a known term — auto-merge raw as alias.
-        if let idx = terms.firstIndex(where: { $0.canonical.lowercased() == c.lowercased() }) {
-            if !r.isEmpty,
-               r.lowercased() != c.lowercased(),
-               !terms[idx].aliases.contains(where: { $0.lowercased() == r.lowercased() }) {
-                terms[idx].aliases.append(r)
-            }
-            return
-        }
+        let rawKey = CmuxContext.Correction.key(r)
+        guard !c.isEmpty, !r.isEmpty, rawKey != CmuxContext.Correction.key(c),
+              !terms.contains(where: { term in
+                  (term.aliases + (term.contextAliases ?? [])).contains {
+                      CmuxContext.Correction.key($0) == rawKey
+                  }
+              }) else { return }
 
         // Update existing candidate.
         if let idx = candidates.firstIndex(where: { $0.canonical.lowercased() == c.lowercased() }) {
@@ -141,13 +212,20 @@ final class Vocabulary: ObservableObject {
     }
 
     func promote(_ candidate: VocabularyCandidate) {
-        add(canonical: candidate.canonical, aliases: candidate.rawForms)
-        candidates.removeAll { $0.id == candidate.id }
+        promoteEdited(candidate, canonical: candidate.canonical, aliases: candidate.rawForms)
     }
 
-    /// Promote с правкой — оператор поменял canonical и/или список алиасов перед добавлением.
     func promoteEdited(_ candidate: VocabularyCandidate, canonical: String, aliases: [String]) {
-        add(canonical: canonical, aliases: aliases)
+        let name = canonical.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        if let index = terms.firstIndex(where: { $0.canonical.caseInsensitiveCompare(name) == .orderedSame }) {
+            var existing = Set((terms[index].aliases + (terms[index].contextAliases ?? [])).map(CmuxContext.Correction.key))
+            let additions = aliases.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && existing.insert(CmuxContext.Correction.key($0)).inserted }
+            terms[index].aliases.append(contentsOf: additions)
+        } else {
+            add(canonical: name, aliases: aliases)
+        }
         candidates.removeAll { $0.id == candidate.id }
     }
 
@@ -181,7 +259,7 @@ final class Vocabulary: ObservableObject {
         else { return text }
         let range = NSRange(text.startIndex..., in: text)
         return re.stringByReplacingMatches(
-            in: text, options: [], range: range, withTemplate: with
+            in: text, options: [], range: range, withTemplate: NSRegularExpression.escapedTemplate(for: with)
         )
     }
 }

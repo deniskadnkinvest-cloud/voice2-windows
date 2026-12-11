@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import Combine
+import OSLog
 
 struct LogEntry: Identifiable {
     let id = UUID()
@@ -11,6 +12,11 @@ struct HistoryEntry: Identifiable, Codable {
     var id = UUID()
     let text: String
     let timestamp: Date
+    var recoveryFile: UUID?
+
+    var audioURL: URL? {
+        recoveryFile.map { Recorder.recoveryDirectory.appendingPathComponent($0.uuidString + ".wav") }
+    }
 }
 
 @MainActor
@@ -21,9 +27,18 @@ final class AppState: ObservableObject {
     @Published var micOK = false
     @Published var axOK = false
     @Published var hotkeyOK = false
+    @Published private(set) var screenCaptureOK = CGPreflightScreenCaptureAccess()
     @Published var logLines: [LogEntry] = []
     @Published var history: [HistoryEntry] = []
-    @Published var inFlightCount: Int = 0  // pending whisper/polish jobs in background
+    @Published var inFlightCount: Int = 0
+    @Published private(set) var processingHistoryID: UUID?
+    @Published private(set) var emptyHistoryAudio: Set<UUID> = []
+
+    private let diagnostics = Logger(subsystem: "com.voicetut.local", category: "dictation")
+    private var processingTask: Task<Void, Never>?
+    private var processingRecording: Recorder.Recording?
+    private var contextTask: Task<WindowContext.Capture?, Never>?
+    private var pasteDestinationTask: Task<WindowContext.Destination?, Never>?
 
     private let historyKey = "v2.history"
     private let historyLimit = 30
@@ -40,25 +55,14 @@ final class AppState: ObservableObject {
     private let hotkey   = Hotkey()
     private var timer: Timer?
     private var seconds = 0
-    private var recordingMaxPeak: Float = -160
 
-    // Generation counter: identifies each recording session.
-    // Used to decide injection: if a newer recording has started by the time
-    // this one finishes, we don't inject (active app context shifted) — but
-    // we DO still complete processing and add to history. Previously this was
-    // used to drop stale results entirely; that lost work on accidental double-tap.
+    // Identifies the recording through the delayed paste callback.
     private var generation = 0
 
-    private var prevApp: NSRunningApplication?
-    private var targetApp: NSRunningApplication?
-    private let myBundle = Bundle.main.bundleIdentifier ?? "com.voicetut.local"
-
-    // Captured at recording-start: Shift held = skip LLM polish for this dictation.
-    private var shiftHeldAtStart = false
 
     private init() {
         // One-time миграция с com.voice2.local → com.voicetut.local после ренейминга.
-        // Должна сработать ДО loadHistory() / Vocabulary.shared / Polisher.loadSettings(),
+        // Должна сработать ДО loadHistory() / Vocabulary.shared,
         // иначе все они увидят пустые значения и перезапишут пустотой.
         Self.migrateLegacyUserDefaults()
 
@@ -69,8 +73,14 @@ final class AppState: ObservableObject {
 
         hotkey.onDown = { [weak self] in
             Task { @MainActor [weak self] in
-                self?.log("🔑 onDown → startRecording()")
-                self?.startRecording()
+                guard let self else { return }
+                if self.processingTask != nil {
+                    self.hotkey.invalidateTap()
+                    self.cancelProcessing(fromHotkey: true)
+                } else {
+                    self.startRecording()
+                    if !self.isRecording { self.hotkey.invalidateTap() }
+                }
             }
         }
         hotkey.onUp = { [weak self] in
@@ -80,9 +90,13 @@ final class AppState: ObservableObject {
             }
         }
 
-        trackFrontmostApp()
-
         loadHistory()
+        importRecoveryHistory()
+        emptyHistoryAudio = Set(history.compactMap { entry in
+            guard let audio = entry.audioURL, FileManager.default.isReadableFile(atPath: audio.path),
+                  !Recorder.hasAudioFrames(at: audio) else { return nil }
+            return entry.id
+        })
 
         // Synchronous checks — run before SwiftUI renders the first frame
         // so badges are correct on launch without any flicker.
@@ -104,18 +118,7 @@ final class AppState: ObservableObject {
             }
         }
 
-        // Mirror NetworkMonitor → Pill.offline so the cloud icon reflects connectivity.
-        let net = NetworkMonitor.shared
-        Pill.shared.setOffline(!net.isOnline)
-        netObserver = net.objectWillChange.sink { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard self != nil else { return }
-                Pill.shared.setOffline(!NetworkMonitor.shared.isOnline)
-            }
-        }
     }
-
-    private var netObserver: AnyCancellable?
 
     // MARK: - Recording
 
@@ -126,7 +129,11 @@ final class AppState: ObservableObject {
 
     func startRecording() {
         log("▶ startRecording() вызван (mic=\(micOK) isRec=\(isRecording) limit=\(UsageTracker.shared.isLimitReached))")
-        guard !isRecording else { return }
+        guard !isRecording, processingTask == nil else { return }
+        guard !recorder.isFinalizing else {
+            Pill.shared.showError("Аудиозапись ещё закрывается")
+            return
+        }
         guard micOK else {
             Pill.shared.showError("Нет доступа к микрофону")
             log("❌ Нет доступа к микрофону")
@@ -138,30 +145,40 @@ final class AppState: ObservableObject {
             return
         }
 
-        targetApp = prevApp
-        generation += 1  // invalidate any in-flight whisper task
-        recordingMaxPeak = -160
+        generation += 1
 
-        // Snapshot Shift state at start — Shift held = user wants this dictation
-        // to stay 100% local (no OpenAI round-trip).
-        shiftHeldAtStart = NSEvent.modifierFlags.contains(.shift)
-        let polishOn = Polisher.loadSettings().enabled
-        let willSkip = shiftHeldAtStart || !NetworkMonitor.shared.isOnline || !polishOn
-        Pill.shared.setWillSkipPolish(willSkip)
-        if shiftHeldAtStart { log("⇧ Shift зажат — полировка пропущена для этой диктовки") }
-
-        let (devID, devLabel) = resolveInputDevice()
-        guard recorder.start(deviceID: devID) else {
+        guard StreamingRecognition.isInstalled else {
+            Pill.shared.showError("Файлы TinyASR отсутствуют")
+            log("Файлы TinyASR отсутствуют. Переустанови VoiceTuT из образа приложения.")
+            return
+        }
+        let gen = generation
+        guard recorder.start(device: { self.resolveInputDevice() }, onCaptureFailure: { [weak self] in
+            Task { @MainActor in
+                guard let self, self.generation == gen, self.isRecording else { return }
+                self.stopRecording()
+                self.hotkey.resetAfterCaptureFailure()
+            }
+        }) else {
             Pill.shared.showError("Ошибка аудио")
             log("❌ Не удалось запустить запись")
             return
         }
-        log("🎙 Источник: \(devLabel)")
+
+        contextTask = nil
+        if UserDefaults.standard.bool(forKey: WindowContext.preferenceKey),
+           let app = NSWorkspace.shared.frontmostApplication,
+           app.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            let pid = app.processIdentifier
+            let bundle = app.bundleIdentifier
+            contextTask = Task { await WindowContext.capture(processID: pid, bundleIdentifier: bundle) }
+        }
 
         isRecording = true
         seconds = 0
         Pill.shared.show()
         log("▶ Запись началась")
+        diagnostics.notice("Recording started")
 
         // Таймер в .common-режиме + tolerance: счётчик секунд не замирает, даже когда
         // главный run-loop уходит в tracking-режим (перетаскивание пилюли, меню и т.п.),
@@ -171,10 +188,6 @@ final class AppState: ObservableObject {
                 guard let self, self.isRecording else { return }
                 self.seconds += 1
                 Pill.shared.update(seconds: self.seconds)
-                // Track peak over entire recording so the silence check uses the max, not the instantaneous level at stop time
-                if let p = self.recorder.peakPower(), p > self.recordingMaxPeak {
-                    self.recordingMaxPeak = p
-                }
             }
         }
         t.tolerance = 0.15
@@ -182,8 +195,7 @@ final class AppState: ObservableObject {
         timer = t
     }
 
-    // Minimum peak level (dB) to send to Whisper.
-    // Below this threshold the recording is treated as silence — prevents hallucinations.
+    // Treat low-level recordings as silence to avoid spurious transcriptions.
     private let silenceThreshold: Float = -35
 
     func stopRecording() {
@@ -192,125 +204,134 @@ final class AppState: ObservableObject {
         timer?.invalidate()
         timer = nil
 
-        // Take one last sample, then use the max across the entire recording
-        if let p = recorder.peakPower(), p > recordingMaxPeak { recordingMaxPeak = p }
-        let peak: Float? = recordingMaxPeak > -150 ? recordingMaxPeak : nil
-        guard let wav = recorder.stop() else {
+        guard let recording = recorder.stop() else {
             Pill.shared.hide()
             return
         }
 
-        if let peak, peak < silenceThreshold {
-            log("🤫 Тишина (пик \(Int(peak)) dB) — пропускаю")
-            Pill.shared.hide()
-            try? FileManager.default.removeItem(at: wav)
-            return
+        if let application = NSWorkspace.shared.frontmostApplication,
+           application.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            let pid = application.processIdentifier
+            let bundle = application.bundleIdentifier
+            pasteDestinationTask = Task { await WindowContext.destination(processID: pid, bundleIdentifier: bundle) }
         }
 
-        log("⏸ Остановлено (пик \(peak.map { "\(Int($0)) dB" } ?? "?"), запускаю whisper…")
+        log("⏸ Остановлено, получаю текст…")
         Pill.shared.showTranscribing()
 
-        let target = targetApp
-        let gen = self.generation  // captured — identifies this specific recording
+        guard let fileID = UUID(uuidString: recording.url.deletingPathExtension().lastPathComponent) else { return }
+        let entry = HistoryEntry(text: "", timestamp: Date(), recoveryFile: fileID)
+        history.insert(entry, at: 0)
+        saveHistory()
+        process(recording, historyID: entry.id, generation: generation)
+    }
 
-        // Snapshot vocabulary + polisher settings on the main actor before detaching.
-        let whisperPrompt = Vocabulary.shared.whisperPrompt()
-        let canonicalTerms = Vocabulary.shared.terms.map { $0.canonical }
-        let polishSettings = Polisher.loadSettings()
-        let skipPolish = shiftHeldAtStart || !NetworkMonitor.shared.isOnline
+    var canRetryHistory: Bool { !isRecording && processingTask == nil }
 
-        // Track this job in the in-flight queue. The badge shows how many
-        // recordings are still pending insertion.
-        self.inFlightCount += 1
-        Pill.shared.setQueueCount(self.inFlightCount)
+    func retryHistory(_ id: UUID) {
+        guard canRetryHistory, !emptyHistoryAudio.contains(id), let entry = history.first(where: { $0.id == id }),
+              let audio = entry.audioURL, FileManager.default.isReadableFile(atPath: audio.path) else { return }
+        Pill.shared.showTranscribing()
+        log("Повторное распознавание из истории")
+        process(recorder.recoveredRecording(from: audio), historyID: id, generation: nil)
+    }
 
-        Task.detached(priority: .userInitiated) {
-            // 1. Whisper — локально, ~1–2 c на M-series.
-            let raw = await Whisper.run(wav: wav, initialPrompt: whisperPrompt)
+    private func process(_ recording: Recorder.Recording, historyID: UUID, generation: Int?) {
+        processingHistoryID = historyID
+        inFlightCount = 1
+        Pill.shared.setQueueCount(inFlightCount)
+        processingRecording = recording
+        diagnostics.notice("Processing started")
 
-            // 2. Алиасы словаря — детерминированно и быстро. Это «быстрый» текст,
-            //    который можно вставить немедленно, не дожидаясь облака.
-            var fast: String? = nil
-            if let txt = raw {
-                fast = await MainActor.run { Vocabulary.shared.applyAliases(to: txt) }
+        processingTask = Task.detached(priority: .userInitiated) {
+            defer {
+                Task { @MainActor in self.processingDidEnd() }
             }
-            guard let fastText = fast,
-                  !fastText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            guard await recording.waitUntilFinalized() else {
+                recording.cancelRecognition()
                 await MainActor.run {
-                    self.inFlightCount = max(0, self.inFlightCount - 1)
-                    Pill.shared.setQueueCount(self.inFlightCount)
-                    self.log("⚠️ Пустой результат (тишина или ошибка whisper)")
-                    if self.generation == gen && self.inFlightCount == 0 { Pill.shared.hide() }
+                    guard !Task.isCancelled else { return }
+                    self.log("Аудиозапись не закрылась вовремя · файл оставлен в папке восстановления")
+                    self.diagnostics.error("Audio finalization timed out")
+                    Pill.shared.showError("Аудиозапись не закрылась вовремя")
                 }
                 return
             }
-
-            // 3. Нужна ли полировка?
-            let reason = self.polishDecisionReason(text: fastText, settings: polishSettings, skip: skipPolish)
-            await MainActor.run { self.log(reason.0) }
-
-            guard reason.1 else {
-                // Без полировки — вставляем быстрый текст сразу.
-                await self.finishJob(text: fastText, gen: gen, target: target, candidates: [])
+            guard !Task.isCancelled else { return }
+            let peak = recording.peak
+            if peak > -150 && peak < self.silenceThreshold {
+                recording.cancelRecognition()
+                await MainActor.run {
+                    guard !Task.isCancelled else { return }
+                    self.log("На записи не слышно речи · аудио доступно в истории")
+                    Pill.shared.showError("Речь не распознана · аудио в истории")
+                }
                 return
             }
-
-            // 4. Полировка идёт в фоне и НЕ блокирует вставку дольше дедлайна:
-            //    • облако ответило быстро → вставляем уже отполированный текст;
-            //    • сеть тормозит → вставляем быстрый текст, а полировка дотянется
-            //      в фоне и лишь обновит запись истории.
-            //    Это убирает зависания на 20–30 c, когда api.openai.com недоступен.
-            await MainActor.run { Pill.shared.setCloudInFlight(true) }
-            let polishTask = Task.detached(priority: .userInitiated) {
-                await Polisher.polish(text: fastText, terms: canonicalTerms, settings: polishSettings)
-            }
-
-            if let result = await self.awaitWithinDeadline(polishTask, seconds: self.polishInjectDeadline) {
-                // Облако успело — вставляем отполированный текст.
-                await MainActor.run { Pill.shared.setCloudInFlight(false) }
-                await self.finishJob(text: result.text, gen: gen, target: target, candidates: result.candidates)
-            } else {
-                // Дедлайн вышел — вставляем быстрый текст немедленно.
-                let entryID = await self.finishJob(text: fastText, gen: gen, target: target, candidates: [])
+            guard let raw = await recording.transcribe(),
+                  !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                guard !Task.isCancelled else { return }
+                let hasAudio = Recorder.hasAudioFrames(at: recording.url)
                 await MainActor.run {
-                    Pill.shared.setCloudInFlight(false)
-                    self.log("⚡️ Облако тормозит — вставил быстрый текст, полировка догрузится в историю")
-                }
-                // Фоном: дождаться полировки и обновить запись истории.
-                Task.detached {
-                    let result = await polishTask.value
-                    await MainActor.run {
-                        for c in result.candidates {
-                            Vocabulary.shared.recordCandidate(canonical: c.canonical, raw: c.raw)
+                    guard !Task.isCancelled else { return }
+                    if hasAudio {
+                        self.log("Не удалось распознать речь · повтор доступен в истории")
+                        self.diagnostics.error("TinyASR returned no transcription")
+                        Pill.shared.showError("Речь не распознана · проверь историю")
+                    } else {
+                        if FileManager.default.isReadableFile(atPath: recording.url.path) {
+                            self.emptyHistoryAudio.insert(historyID)
                         }
-                        let polished = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let fastClean = fastText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if let entryID, !polished.isEmpty, polished != fastClean {
-                            self.updateHistoryText(id: entryID, to: polished)
-                            self.log("✨ Полировка догрузилась — история обновлена")
-                        }
+                        self.log("В файле записи нет звука")
+                        self.diagnostics.error("Capture ended with no audio frames")
+                        Pill.shared.showError("В файле записи нет звука")
                     }
                 }
+                return
+            }
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                self.log("Распознавание завершено · TinyASR")
+                self.diagnostics.notice("TinyASR completed")
+            }
+            if await self.finishJob(recognized: raw, gen: generation, historyID: historyID) {
+                try? FileManager.default.removeItem(at: recording.url)
             }
         }
     }
 
-    // Дедлайн вставки: сколько максимум ждать облачную полировку, прежде чем
-    // вставить быстрый (whisper+словарь) текст. Облако обычно отвечает <2 c;
-    // если нет — пользователя не держим.
-    private let polishInjectDeadline: Double = 2.0
+    func cancelProcessing(fromHotkey: Bool = false) {
+        guard let processingTask, !processingTask.isCancelled, let processingHistoryID,
+              history.contains(where: { $0.id == processingHistoryID && $0.recoveryFile != nil }) else { return }
+        processingTask.cancel()
+        processingRecording?.cancelRecognition()
+        Pill.shared.showError("Распознавание отменено")
+        log("Распознавание отменено · повтор доступен в истории")
+        if fromHotkey {
+            diagnostics.notice("Processing cancelled by dictation shortcut")
+        } else {
+            diagnostics.notice("Processing cancelled from the menu")
+        }
+    }
 
-    /// Ждёт результат задачи не дольше `seconds`. Вернёт результат, если успел,
-    /// иначе nil. ВАЖНО: переданная задача НЕ отменяется и НЕ дожидается —
-    /// при таймауте она продолжает работу в фоне (полировка дотянется и обновит
-    /// историю). Гонщики — неструктурированные Task, поэтому функция возвращается
-    /// сразу, как только сработал первый (а не дожидается обоих, как у TaskGroup).
-    nonisolated private func awaitWithinDeadline(
-        _ task: Task<Polisher.Result, Never>, seconds: Double
-    ) async -> Polisher.Result? {
+    private func processingDidEnd() {
+        inFlightCount = 0
+        Pill.shared.setQueueCount(0)
+        processingTask = nil
+        processingRecording = nil
+        processingHistoryID = nil
+        contextTask?.cancel()
+        contextTask = nil
+        pasteDestinationTask?.cancel()
+        pasteDestinationTask = nil
+        diagnostics.notice("Processing ended")
+    }
+
+    nonisolated private func awaitWithinDeadline<Result: Sendable>(
+        _ task: Task<Result, Never>, seconds: Double
+    ) async -> Result? {
         let gate = ResumeOnce()
-        return await withCheckedContinuation { (cont: CheckedContinuation<Polisher.Result?, Never>) in
-            // Наблюдатель: дождаться полировки.
+        return await withCheckedContinuation { (cont: CheckedContinuation<Result?, Never>) in
             Task {
                 let r = await task.value
                 if await gate.claim() { cont.resume(returning: r) }
@@ -323,45 +344,70 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Завершение задачи на главном акторе: учёт очереди, история, авто-вставка
-    /// в активное приложение (только если запись всё ещё самая свежая).
-    /// Возвращает id созданной записи истории — чтобы фоновая полировка могла её обновить.
-    @MainActor @discardableResult
-    private func finishJob(
-        text: String, gen: Int, target: NSRunningApplication?, candidates: [Polisher.Candidate]
-    ) -> UUID? {
-        let isLatest = (self.generation == gen)
-
-        if !candidates.isEmpty {
-            for c in candidates { Vocabulary.shared.recordCandidate(canonical: c.canonical, raw: c.raw) }
-            self.log("📚 \(candidates.count) кандидат(ов) в словарь")
+    private func finishJob(recognized: String, gen: Int?, historyID: UUID) async -> Bool {
+        let context: WindowContext.Capture?
+        if let contextTask {
+            context = await awaitWithinDeadline(contextTask, seconds: 1.2) ?? nil
+            if context == nil { contextTask.cancel() }
+        } else {
+            context = nil
+        }
+        guard !Task.isCancelled else { return false }
+        let terms = context?.terms ?? []
+        if let context {
+            let source = context.lineCount.map { "cmux · \($0) строк · " }
+                ?? (context.usesVisualText ? "видимый текст · " : "")
+            log("Контекст окна · \(source)\(terms.count) терминов")
+            diagnostics.notice("Context read: \(context.lineCount ?? 0, privacy: .public) lines, \(terms.count, privacy: .public) terms")
+        } else if contextTask != nil {
+            log("Контекст окна · текст недоступен")
+            diagnostics.notice("Context unavailable")
         }
 
-        self.inFlightCount = max(0, self.inFlightCount - 1)
-        Pill.shared.setQueueCount(self.inFlightCount)
+        let isLatest = gen == generation
 
-        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = Vocabulary.shared.applyAliases(to: recognized)
+        let savedAliases = Vocabulary.shared.contextAliases
+        let result = CmuxContext.resolve(terms, in: text, learned: savedAliases)
+        let adjusted = result.text
+        if adjusted != text {
+            log("Написание уточнено по контексту окна")
+            diagnostics.notice("Context adjusted transcription")
+        }
+        let clean = adjusted.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else {
             self.log("⚠️ Пустой результат")
-            if isLatest && self.inFlightCount == 0 { Pill.shared.hide() }
-            return nil
+            if isLatest { Pill.shared.hide() }
+            return false
         }
 
+        guard completeHistory(historyID, text: clean) else { return false }
         UsageTracker.shared.addWords(from: clean)
         let used = UsageTracker.shared.wordsThisMonth
         let limit = UsageTracker.freeLimit
-        let entryID = self.appendHistory(clean)
 
-        if isLatest {
+        if let gen, isLatest {
             self.log("✅ \"\(String(clean.prefix(60)))\"  [\(used)/\(limit) слов]")
             Pill.shared.showResult(clean)
-            self.injectText(clean, target: target, myBundle: self.myBundle)
+            await self.injectText(clean, gen: gen)
         } else {
-            // Новая запись уже стартовала — не вставляем, чтобы не уронить текст
-            // в чужой контекст. Транскрипт уже в истории, можно скопировать кликом.
-            self.log("💾 Фоновая запись готова, добавлена в историю (новая запись активна — не вставляем)")
+            self.log("Текст сохранён в истории")
+            Pill.shared.showResult(clean)
         }
-        return entryID
+        if !Task.isCancelled, !terms.isEmpty, context?.usesVisualText != true {
+            let evidence = recognized == text ? result : CmuxContext.resolve(terms, in: recognized, learned: savedAliases)
+            let learned = Vocabulary.shared.observeContext(evidence.observations)
+            if UserDefaults.standard.object(forKey: Vocabulary.contextLearningKey) as? Bool != false {
+                for suggestion in evidence.suggestions {
+                    Vocabulary.shared.recordCandidate(canonical: suggestion.canonical, raw: suggestion.raw)
+                }
+            }
+            if learned > 0 {
+                log("Словарь пополнен по контексту · \(learned)")
+                diagnostics.notice("Learned \(learned, privacy: .public) vocabulary aliases")
+            }
+        }
+        return true
     }
 
     // Выбор устройства ввода по настройке `v2.audio.device`:
@@ -370,16 +416,11 @@ final class AppState: ObservableObject {
     //  • "builtin" — всегда встроенный
     //  • "system" — всегда системный по умолчанию (старое поведение)
     //  • "<uid>" — конкретное устройство
-    // Возвращает (AudioDeviceID? для recorder, человекочитаемую метку для лога).
-    // Возвращает (AudioDeviceID?, метка). nil = «использовать системный дефолт»
-    // → AppState/Recorder идут безопасным путём AVAudioRecorder (не AVAudioEngine).
-    // Конкретный id возвращается ТОЛЬКО когда реально переопределяем устройство
-    // (оно отличается от системного дефолта) — тогда включается AVAudioEngine-путь.
+    // A nil device selects the system microphone without an explicit device override.
     nonisolated func resolveInputDevice() -> (AudioDeviceID?, String) {
         let choice = UserDefaults.standard.string(forKey: "v2.audio.device") ?? "auto"
         let sysDefault = AudioDevices.systemDefaultInput()
 
-        // helper: если цель == системный дефолт, отдаём nil (безопасный путь)
         func resolve(_ target: AudioInputDevice?, label: String) -> (AudioDeviceID?, String) {
             guard let target else { return (nil, "системный по умолчанию") }
             if let sysDefault, sysDefault.id == target.id {
@@ -403,42 +444,30 @@ final class AppState: ObservableObject {
         }
     }
 
-    // Returns (log-string, willActuallyPolish). Used to print an explicit
-    // diagnostic line for every dictation so the user knows whether anything
-    // went to OpenAI and, if not, exactly why.
-    nonisolated private func polishDecisionReason(
-        text: String,
-        settings: Polisher.Settings,
-        skip: Bool
-    ) -> (String, Bool) {
-        let len = text.trimmingCharacters(in: .whitespacesAndNewlines).count
-        if !settings.enabled {
-            return ("☁️/  Полировка пропущена: тумблер выключен в настройках", false)
-        }
-        if settings.apiKey.isEmpty {
-            return ("☁️/  Полировка пропущена: не вбит OpenAI API key", false)
-        }
-        if skip {
-            return ("☁️/  Полировка пропущена: Shift был зажат или нет интернета", false)
-        }
-        if len < settings.minLength {
-            return ("☁️/  Полировка пропущена: текст \(len) симв. < порога \(settings.minLength)", false)
-        }
-        return ("✨ Полировка → OpenAI \(settings.model) (текст \(len) симв.)", true)
-    }
-
-    private func injectText(_ text: String, target: NSRunningApplication?, myBundle: String) {
-        let isSelfFront = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == myBundle
-
-        if isSelfFront {
-            // Voice2 own window is up — just put text on the clipboard.
-            // No focus-stealing, no auto-paste. User decides where to paste.
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
-            log("📋 Voice2 во фронте — текст в буфер, без вставки")
+    private func injectText(_ text: String, gen: Int) async {
+        let destination: WindowContext.Destination?
+        if let pasteDestinationTask {
+            destination = await awaitWithinDeadline(pasteDestinationTask, seconds: 1) ?? nil
         } else {
-            // Some other app is up — paste into it without switching focus.
-            Injector.paste(text)
+            destination = nil
+        }
+        guard !Task.isCancelled else { return }
+        if let destination {
+            let posted = await Injector.paste(text) {
+                guard self.generation == gen else { return false }
+                return await destination.matches()
+            }
+            if posted {
+                diagnostics.notice("Paste shortcut sent")
+            } else if !Task.isCancelled {
+                Injector.copy(text)
+                log("Автовставка недоступна · текст скопирован в буфер обмена")
+                diagnostics.notice("Paste unavailable, copied to clipboard")
+            }
+        } else {
+            Injector.copy(text)
+            log("Текст скопирован в буфер обмена")
+            diagnostics.notice("Copied to clipboard: no verified paste destination")
         }
     }
 
@@ -449,14 +478,16 @@ final class AppState: ObservableObject {
     func refreshPermissions(forced: Bool = false) async {
         let newMic    = AVAudioApplication.shared.recordPermission == .granted
         let newAX     = AXIsProcessTrusted()
+        let newScreen = CGPreflightScreenCaptureAccess()
         if !hotkey.isActive { _ = hotkey.start() }
         let newHotkey = hotkey.isActive
 
-        let changed = newMic != micOK || newAX != axOK || newHotkey != hotkeyOK
+        let changed = newMic != micOK || newAX != axOK || newHotkey != hotkeyOK || newScreen != screenCaptureOK
         micOK = newMic; axOK = newAX; hotkeyOK = newHotkey
+        if screenCaptureOK != newScreen { screenCaptureOK = newScreen }
 
         if changed || forced {
-            let status = "mic:\(micOK ? "✓" : "✗")  ax:\(axOK ? "✓" : "✗")  hotkey:\(hotkeyOK ? "✓" : "✗")"
+            let status = "mic:\(micOK ? "✓" : "✗")  ax:\(axOK ? "✓" : "✗")  hotkey:\(hotkeyOK ? "✓" : "✗")  screen:\(screenCaptureOK ? "✓" : "✗")"
             log(forced ? "🔄 Проверено: \(status)" : "Perms  \(status)")
         }
 
@@ -489,26 +520,20 @@ final class AppState: ObservableObject {
         )
     }
 
+    func requestScreenCapture() {
+        screenCaptureOK = CGRequestScreenCaptureAccess()
+    }
+
+    func openScreenCaptureSettings() {
+        NSWorkspace.shared.open(
+            URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture")!
+        )
+    }
+
     func openInputMonitoring() {
         NSWorkspace.shared.open(
             URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ListenEvent")!
         )
-    }
-
-    // MARK: - App tracking
-
-    private func trackFrontmostApp() {
-        if let a = NSWorkspace.shared.frontmostApplication, a.bundleIdentifier != myBundle {
-            prevApp = a
-        }
-        NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
-        ) { [weak self] n in
-            guard let self,
-                  let a = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                  a.bundleIdentifier != self.myBundle else { return }
-            Task { @MainActor [weak self] in self?.prevApp = a }
-        }
     }
 
     // MARK: - History
@@ -525,29 +550,50 @@ final class AppState: ObservableObject {
         UserDefaults.standard.set(data, forKey: historyKey)
     }
 
-    @discardableResult
-    func appendHistory(_ text: String) -> UUID? {
-        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return nil }
-        let entry = HistoryEntry(text: clean, timestamp: Date())
-        history.insert(entry, at: 0)
-        if history.count > historyLimit { history = Array(history.prefix(historyLimit)) }
-        saveHistory()
-        return entry.id
+    private func importRecoveryHistory() {
+        let key = "v2.history.recoveryImported"
+        guard !UserDefaults.standard.bool(forKey: key) else { return }
+        let keys: Set<URLResourceKey> = [.creationDateKey, .isRegularFileKey]
+        let files: [URL]
+        do {
+            files = try FileManager.default.contentsOfDirectory(at: Recorder.recoveryDirectory,
+                                                               includingPropertiesForKeys: Array(keys))
+        } catch {
+            return
+        }
+        let existing = Set(history.compactMap(\.recoveryFile))
+        let recoveries = files.compactMap { file -> HistoryEntry? in
+            guard file.pathExtension == "wav",
+                  let id = UUID(uuidString: file.deletingPathExtension().lastPathComponent),
+                  !existing.contains(id),
+                  let values = try? file.resourceValues(forKeys: keys), values.isRegularFile == true,
+                  let audio = try? AVAudioFile(forReading: file), audio.length > 0 else { return nil }
+            return HistoryEntry(text: "", timestamp: values.creationDate ?? Date(), recoveryFile: id)
+        }
+        if !recoveries.isEmpty {
+            history = (history + recoveries).sorted { $0.timestamp > $1.timestamp }
+            saveHistory()
+        }
+        UserDefaults.standard.set(true, forKey: key)
     }
 
-    /// Фоновая полировка догрузилась — обновляем уже добавленную запись истории.
-    /// Буфер обмена НЕ трогаем (пользователь мог скопировать что-то своё); хочет
-    /// отполированный вариант — кликнет по записи в истории.
-    func updateHistoryText(id: UUID, to newText: String) {
-        let clean = newText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty, let idx = history.firstIndex(where: { $0.id == id }) else { return }
-        history[idx] = HistoryEntry(id: id, text: clean, timestamp: history[idx].timestamp)
+    private func completeHistory(_ id: UUID, text: String) -> Bool {
+        guard let index = history.firstIndex(where: { $0.id == id && $0.recoveryFile != nil }) else { return false }
+        history[index] = HistoryEntry(id: id, text: text, timestamp: history[index].timestamp)
+        var remaining = historyLimit - 1
+        history.removeAll { entry in
+            guard entry.id != id, entry.recoveryFile == nil else { return false }
+            guard remaining > 0 else { return true }
+            remaining -= 1
+            return false
+        }
         saveHistory()
+        return true
     }
 
     func clearHistory() {
-        history.removeAll()
+        guard canRetryHistory else { return }
+        history.removeAll { $0.recoveryFile == nil }
         saveHistory()
     }
 
@@ -598,7 +644,7 @@ final class AppState: ObservableObject {
         // Берём только ключи нашего префикса — не таскаем чужой шум типа NSWindow геометрии.
         let all = legacy.dictionaryRepresentation()
         var copied = 0
-        for (key, value) in all where key.hasPrefix("v2.") {
+        for (key, value) in all where key.hasPrefix("v2.") && !key.hasPrefix("v2.polish.") {
             // Не перезаписываем уже существующие значения (на случай если оператор
             // успел что-то ввести в новом домене).
             if std.object(forKey: key) == nil {
@@ -611,8 +657,7 @@ final class AppState: ObservableObject {
     }
 }
 
-/// Гарантирует, что continuation сработает ровно один раз в гонке двух задач
-/// (полировка vs дедлайн). Первый, кто вызвал claim(), получает true.
+/// Allows either the background result or its deadline to resolve the continuation.
 actor ResumeOnce {
     private var done = false
     func claim() -> Bool {

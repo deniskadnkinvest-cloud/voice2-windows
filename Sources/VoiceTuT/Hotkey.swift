@@ -56,7 +56,13 @@ final class Hotkey {
     // в тон AppState.hotkeyKey, который тоже стартует с .fn. UserDefaults может
     // переопределить выбор позже, если оператор сам сменит кнопку в настройках.
     var selectedKey: HotkeyKey = .fn {
-        didSet { lastFnDown = false }
+        didSet {
+            lastFnDown = false
+            flushPendingRelease()
+            handsFree = false
+            ignoreNextUp = false
+            isDownState = false
+        }
     }
 
     private(set) var isActive = false
@@ -70,8 +76,9 @@ final class Hotkey {
 
     // Double-tap → hands-free mode
     private var handsFree = false
-    private var lastUpTime: Date = .distantPast
-    private var lastDownTime: Date = .distantPast
+    private let doubleTapInterval: TimeInterval = 0.35
+    private var lastDownTime: TimeInterval = 0
+    private var pendingRelease: DispatchWorkItem?
     private var ignoreNextUp = false
     private var isDownState = false  // dedup duplicate edges (same direction in a row)
 
@@ -154,6 +161,7 @@ final class Hotkey {
         if let m = fnGlobalMonitor { NSEvent.removeMonitor(m); fnGlobalMonitor = nil }
         if let m = fnLocalMonitor  { NSEvent.removeMonitor(m); fnLocalMonitor  = nil }
         isActive = false
+        flushPendingRelease()
         handsFree = false
         lastFnDown = false
         isDownState = false
@@ -202,28 +210,58 @@ final class Hotkey {
         guard isDown != isDownState else { return }
         isDownState = isDown
 
-        let now = Date()
+        let now = ProcessInfo.processInfo.systemUptime
         if isDown {
+            lastDownTime = now
             if handsFree {
                 handsFree = false
                 ignoreNextUp = true
                 fire(down: false)
                 logCallback?("[Hotkey] Hands-free OFF")
+            } else if let pendingRelease {
+                pendingRelease.cancel()
+                self.pendingRelease = nil
+                handsFree = true
+                logCallback?("[Hotkey] Hands-free ON")
             } else {
                 fire(down: true)
-                // Double-tap detection: this down came within 350ms of the previous up.
-                // No lower bound — a fast double-tap (40ms between events) is fine.
-                if now.timeIntervalSince(lastUpTime) < 0.35 {
-                    handsFree = true
-                    logCallback?("[Hotkey] Hands-free ON")
-                }
             }
-            lastDownTime = now
-        } else {
-            if ignoreNextUp { ignoreNextUp = false; lastUpTime = now; return }
-            lastUpTime = now
-            if !handsFree { fire(down: false) }
+            return
         }
+
+        if ignoreNextUp {
+            ignoreNextUp = false
+            return
+        }
+        guard !handsFree, lastDownTime > 0 else { return }
+        if now - lastDownTime >= doubleTapInterval {
+            fire(down: false)
+        } else {
+            // Only a short tap can begin the hands-free gesture. Keep this
+            // recording open until the second tap or the end of the gesture.
+            let release = DispatchWorkItem { [weak self] in self?.flushPendingRelease() }
+            pendingRelease = release
+            DispatchQueue.main.asyncAfter(deadline: .now() + doubleTapInterval, execute: release)
+        }
+    }
+
+    func resetAfterCaptureFailure() {
+        invalidateTap()
+        handsFree = false
+        ignoreNextUp = false
+    }
+
+    func invalidateTap() {
+        lastDownTime = 0
+        pendingRelease?.cancel()
+        pendingRelease = nil
+    }
+
+    private func flushPendingRelease() {
+        guard let pendingRelease else { return }
+        pendingRelease.cancel()
+        self.pendingRelease = nil
+        fire(down: false)
     }
 
     private func fire(down: Bool) {

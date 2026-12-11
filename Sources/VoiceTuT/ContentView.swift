@@ -2,78 +2,307 @@ import SwiftUI
 import AppKit
 
 struct ContentView: View {
+    @ObservedObject var updates: AppUpdates
+    @ObservedObject private var app = AppState.shared
+
     var body: some View {
+        let notice = app.isRecording || app.inFlightCount > 0 ? nil : updates.notice
         MainView()
-            .frame(minWidth: 400, idealWidth: 440, minHeight: 520, idealHeight: 640)
+            .disabled(notice != nil)
+            .accessibilityHidden(notice != nil)
+            .blur(radius: notice == nil ? 0 : 4)
+            .overlay {
+                if let notice {
+                    Color.black.opacity(0.42)
+                    UpdateNoticeView(notice: notice, dismiss: updates.dismiss)
+                }
+            }
+            .frame(minWidth: 650, idealWidth: 900, minHeight: 490, idealHeight: 680)
+            .preferredColorScheme(.dark)
+            .tint(PlanetTheme.accent)
     }
 }
 
-// MARK: - Main screen (after login)
-
 struct MainView: View {
-    @ObservedObject var app = AppState.shared
+    private enum Page: CaseIterable {
+        case dictation, history, vocabulary, settings
 
-    var body: some View {
-        VStack(spacing: 0) {
-            header
-            Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    permSection
-                    Divider()
-                    settingsSection
-                    Divider()
-                    MicrophoneSection()
-                    Divider()
-                    ModelSection()
-                    Divider()
-                    VocabularySection()
-                    Divider()
-                    CandidatesSection()
-                    Divider()
-                    PolishSection()
-                    Divider()
-                    recordSection
-                    Divider()
-                    historySection
-                    Divider()
-                    logSection
-                }
-                .padding(16)
+        var title: String {
+            switch self {
+            case .dictation: "Диктовка"
+            case .history: "История"
+            case .vocabulary: "Словарь"
+            case .settings: "Настройки"
+            }
+        }
+
+        var icon: String {
+            switch self {
+            case .dictation: "mic"
+            case .history: "clock"
+            case .vocabulary: "text.book.closed"
+            case .settings: "gearshape"
             }
         }
     }
 
-    // MARK: - Header
+    @ObservedObject private var app = AppState.shared
+    @ObservedObject private var pill = Pill.shared.state
+    @State private var page: Page = .dictation
+    @State private var confirmsHistoryClear = false
+    @AppStorage(PillView.opacityPreferenceKey) private var indicatorOpacity = 1.0
+    @AppStorage(IndicatorPreferences.diameterKey) private var indicatorDiameter = IndicatorPreferences.defaultDiameter
+    @AppStorage(IndicatorPreferences.dragEnabledKey) private var indicatorDragEnabled = true
+    @AppStorage(IndicatorPreferences.behindWindowsKey) private var indicatorBehindWindows = false
+    @State private var showsScreenOptions = false
 
-    var header: some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(app.isRecording ? Color.red : Color.green)
-                .frame(width: 8, height: 8)
-                .animation(.easeInOut(duration: 0.3), value: app.isRecording)
-            Text(app.isRecording ? "Диктую…" : "VoiceTuT")
-                .font(.system(size: 13, weight: .semibold))
-            Spacer()
-            Button("Проверить разрешения") {
-                Task { await app.refreshPermissions(forced: true) }
+    var body: some View {
+        HStack(spacing: 0) {
+            sidebar
+            Rectangle().fill(PlanetTheme.edge).frame(width: 1)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    Text(page.title)
+                        .font(.system(size: 30, weight: .semibold))
+                        .tracking(-0.7)
+                        .accessibilityAddTraits(.isHeader)
+
+                    switch page {
+                    case .dictation:
+                        dashboard
+                    case .history:
+                        historySection.planetCard()
+                    case .vocabulary:
+                        VocabularySection().planetCard()
+                        CandidatesSection().planetCard()
+                    case .settings:
+                        settingsSection.planetCard()
+                        MicrophoneSection().planetCard()
+                        permSection.planetCard()
+                        ContextSection().planetCard()
+                        aboutSection.planetCard()
+                    }
+                }
+                .padding(24)
+                .frame(maxWidth: 1020)
+                .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.plain).font(.system(size: 10)).foregroundColor(.accentColor)
+            .id(page)
         }
-        .padding(.horizontal, 14).padding(.vertical, 10)
+        .foregroundStyle(PlanetTheme.ink)
+        .background(PlanetTheme.canvas)
+        .sheet(item: $editingEntry) { entry in
+            EditHistorySheet(entry: entry) { editingEntry = nil }
+                .frame(width: 460, height: 320)
+        }
+    }
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 9) {
+                if let icon = PlanetTheme.icon {
+                    Image(nsImage: icon)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 32, height: 32)
+                        .accessibilityHidden(true)
+                }
+                Text("VoiceTuT").font(.system(size: 17, weight: .semibold))
+            }
+            .padding(.horizontal, 8)
+            .padding(.bottom, 13)
+
+            ForEach(Page.allCases, id: \.self) { item in
+                Button { page = item } label: {
+                    Label(item.title, systemImage: item.icon)
+                        .font(.system(size: 13, weight: page == item ? .semibold : .medium))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .foregroundStyle(page == item ? PlanetTheme.accent : PlanetTheme.muted)
+                        .background(page == item ? PlanetTheme.accent.opacity(0.13) : .clear,
+                                    in: RoundedRectangle(cornerRadius: 9))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(page == item ? .isSelected : [])
+            }
+            Spacer()
+            Text("Версия \(BuildInfo.version)")
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(PlanetTheme.muted)
+                .padding(.horizontal, 8)
+                .padding(.bottom, 4)
+        }
+        .padding(12)
+        .padding(.top, 10)
+        .frame(width: 174)
+        .frame(maxHeight: .infinity, alignment: .topLeading)
+        .background(PlanetTheme.sidebar)
+    }
+
+    private var dashboard: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            dictationCard
+            shortcutCard("Клавиша диктовки", value: app.hotkeyKey.rawValue, icon: "command")
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Недавние диктовки").font(.system(size: 14, weight: .semibold))
+                    Spacer()
+                    Button("Вся история") { page = .history }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(PlanetTheme.accent)
+                }
+                if app.history.isEmpty {
+                    Text("Здесь появится первая диктовка.")
+                        .foregroundStyle(PlanetTheme.muted)
+                        .font(.callout)
+                } else {
+                    ForEach(app.history.prefix(3)) { entry in historyRow(entry) }
+                }
+            }
+            .planetCard()
+        }
+    }
+
+    private var dictationCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(dictationTitle)
+                .font(.system(size: 35, weight: .semibold))
+                .tracking(-1.1)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+            Text(dictationMessage)
+                .font(.callout)
+                .foregroundStyle(PlanetTheme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+            if app.micOK {
+                HoldButton(isDown: app.isRecording,
+                           onPress: { Task { @MainActor in app.startRecording() } },
+                           onRelease: { Task { @MainActor in app.stopRecording() } })
+                    .frame(width: 210, height: 40)
+                    .accessibilityLabel("Удерживай для диктовки")
+            } else {
+                Button("Выдать доступ к микрофону") {
+                    Task { await app.requestMic() }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+            }
+        }
+        .padding(25)
+        .padding(.trailing, 54)
+        .frame(maxWidth: .infinity, minHeight: 270, alignment: .leading)
+        .background { dictationArtwork }
+        .clipShape(RoundedRectangle(cornerRadius: 19))
+        .overlay {
+            RoundedRectangle(cornerRadius: 19).strokeBorder(PlanetTheme.edge, lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private var dictationArtwork: some View {
+        GeometryReader { proxy in
+            let card = proxy.size
+            let artworkWidth = card.width * 0.79
+            let art = PlanetTheme.illustration
+            let imageSize = art?.size ?? CGSize(width: 1200, height: 800)
+            let scale = max(artworkWidth / imageSize.width, card.height / imageSize.height)
+            let drawnWidth = imageSize.width * scale
+            let drawnHeight = imageSize.height * scale
+            // The upper-right arc of the orbit in the source illustration.
+            let orbit = UnitPoint(x: 0.89, y: 0.365)
+            ZStack(alignment: .trailing) {
+                PlanetTheme.canvas
+                if let art {
+                    Image(nsImage: art)
+                        .resizable()
+                        .frame(width: drawnWidth, height: drawnHeight)
+                        .frame(width: artworkWidth, height: card.height, alignment: .trailing)
+                        .clipped()
+                }
+                LinearGradient(stops: [
+                    .init(color: PlanetTheme.canvas, location: 0),
+                    .init(color: PlanetTheme.canvas.opacity(0.93), location: 0.25),
+                    .init(color: PlanetTheme.canvas.opacity(0.13), location: 0.82)
+                ], startPoint: .leading, endPoint: .trailing)
+
+                PillView(state: pill)
+                    .position(x: card.width - drawnWidth * (1 - orbit.x),
+                              y: card.height / 2 + drawnHeight * (orbit.y - 0.5))
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private var dictationTitle: String {
+        if !app.micOK { return "Нужен микрофон" }
+        if app.isRecording { return "Идёт запись" }
+        switch pill.phase {
+        case .transcribing: return "Распознаём речь"
+        case .done: return "Диктовка готова"
+        case .error: return "Не удалось распознать"
+        default: return "Готов к диктовке"
+        }
+    }
+
+    private var dictationMessage: String {
+        if !app.micOK { return "Разреши VoiceTuT использовать микрофон для диктовки." }
+        switch pill.phase {
+        case .recording(let seconds): return "Запись · \(seconds) с"
+        case .error(let message): return message
+        default: return "Удерживай \(app.hotkeyKey.rawValue), пока говоришь."
+        }
+    }
+
+    private func shortcutCard(_ label: String, value: String, icon: String) -> some View {
+        Button { page = .settings } label: {
+            HStack(spacing: 10) {
+                Image(systemName: icon)
+                    .foregroundStyle(PlanetTheme.accent)
+                    .frame(width: 30, height: 30)
+                    .background(PlanetTheme.accent.opacity(0.13), in: RoundedRectangle(cornerRadius: 8))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(label).font(.caption).foregroundStyle(PlanetTheme.muted)
+                    Text(value).font(.callout.weight(.semibold))
+                }
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(PlanetTheme.muted)
+            }
+            .planetCard()
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - Permissions
 
     var permSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Разрешения").font(.system(size: 12, weight: .semibold))
+            HStack {
+                Text("Разрешения").font(.system(size: 14, weight: .semibold))
+                Spacer()
+                Button("Проверить разрешения") {
+                    Task { await app.refreshPermissions(forced: true) }
+                }
+                .controlSize(.small)
+            }
 
             HStack(spacing: 28) {
                 badge("Микрофон", ok: app.micOK)
-                badge("Accessibility", ok: app.axOK)
-                badge("Хоткей", ok: app.hotkeyOK)
+                badge("Универсальный доступ", ok: app.axOK)
+                badge("Мониторинг ввода", ok: app.hotkeyOK)
+                badge("Доступ к экрану", ok: app.screenCaptureOK)
             }
+
+            Button("Настроить чтение снимков окна…") { showsScreenOptions = true }
+                .controlSize(.small)
+                .popover(isPresented: $showsScreenOptions) {
+                    ScreenContextOptions()
+                        .padding(16)
+                        .frame(width: 430)
+                }
 
             if !app.micOK {
                 Button("Выдать доступ к микрофону") {
@@ -86,7 +315,7 @@ struct MainView: View {
                 VStack(alignment: .leading, spacing: 5) {
                     Text("Accessibility нужен для вставки текста в другие приложения.")
                         .font(.system(size: 10, weight: .semibold)).foregroundColor(.orange)
-                    Text("Настройки → Конфиденциальность → Универсальный доступ → + → Voice2")
+                    Text("Настройки → Конфиденциальность → Универсальный доступ → + → VoiceTuT")
                         .font(.system(size: 10)).foregroundColor(.secondary)
                     Button("Открыть настройки") { app.openAccessibility() }
                         .buttonStyle(.borderedProminent).controlSize(.mini)
@@ -94,9 +323,21 @@ struct MainView: View {
                 .padding(8).background(Color.orange.opacity(0.1)).cornerRadius(6)
             }
 
+            if !app.screenCaptureOK {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Доступ к экрану нужен для чтения текста со снимка активного окна.")
+                        .font(.system(size: 10)).foregroundColor(.secondary)
+                    HStack(spacing: 8) {
+                        Button("Разрешить доступ к экрану") { app.requestScreenCapture() }
+                        Button("Открыть системные настройки") { app.openScreenCaptureSettings() }
+                    }
+                    .controlSize(.small)
+                }
+            }
+
             if !app.hotkeyOK {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Настройки → Конфиденциальность → Мониторинг ввода → + → Voice2")
+                    Text("Настройки → Конфиденциальность → Мониторинг ввода → + → VoiceTuT")
                         .font(.system(size: 10)).foregroundColor(.secondary)
                     HStack(spacing: 8) {
                         Button("Открыть настройки") { app.openInputMonitoring() }
@@ -143,30 +384,63 @@ struct MainView: View {
             Text("Двойной тап хоткея = hands-free режим (запись до следующего тапа)")
                 .font(.system(size: 10)).foregroundColor(.secondary)
 
-            Text("Индикатор-пилюля: зажмите и тяните чтобы переместить")
-                .font(.system(size: 10)).foregroundColor(.secondary)
+            Divider()
 
-            Button("🔬 Диагностика хоткея") { app.diagnoseHotkey() }
-                .buttonStyle(.plain).font(.system(size: 10)).foregroundColor(.accentColor)
+            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 10) {
+                GridRow {
+                    Text("Непрозрачность индикатора")
+                        .fixedSize(horizontal: true, vertical: false)
+                    Slider(value: $indicatorOpacity, in: PillView.opacityRange, step: 0.05) {
+                        Text("Непрозрачность индикатора")
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: 280)
+                    .accessibilityValue(indicatorOpacity.formatted(.percent.precision(.fractionLength(0))))
+                    Text(indicatorOpacity, format: .percent.precision(.fractionLength(0)))
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 52, alignment: .trailing)
+                }
+                GridRow {
+                    Text("Размер индикатора")
+                        .fixedSize(horizontal: true, vertical: false)
+                    Slider(value: $indicatorDiameter, in: IndicatorPreferences.diameterRange, step: 2) {
+                        Text("Размер индикатора")
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: 280)
+                    .accessibilityValue("\(Int(IndicatorPreferences.validDiameter(indicatorDiameter))) пт")
+                    Text("\(Int(IndicatorPreferences.validDiameter(indicatorDiameter))) пт")
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 52, alignment: .trailing)
+                }
+            }
+            Toggle("Разрешить перетаскивание", isOn: $indicatorDragEnabled)
+                .toggleStyle(.checkbox)
+            Toggle("Убирать индикатор за окна в покое", isOn: $indicatorBehindWindows)
+                .toggleStyle(.checkbox)
+
+            DisclosureGroup("Диагностика") {
+                Button("Проверить клавишу диктовки") { app.diagnoseHotkey() }
+                    .buttonStyle(.plain).font(.system(size: 11)).foregroundColor(.accentColor)
+                logSection.padding(.top, 6)
+            }
+            .font(.system(size: 11))
         }
     }
 
-    // MARK: - Record section
-
-    var recordSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Диктовка").font(.system(size: 12, weight: .semibold))
-
-            HoldButton(isDown: app.isRecording,
-                       onPress: { Task { @MainActor in app.startRecording() } },
-                       onRelease: { Task { @MainActor in app.stopRecording() } })
-                .frame(height: 40)
-
-            Text("Или удерживай \(app.hotkeyKey.rawValue) · двойной тап = hands-free")
-                .font(.system(size: 10)).foregroundColor(.secondary)
-
-            Text("Текст вставляется в последнее активное приложение через Cmd+V")
-                .font(.system(size: 10)).foregroundColor(.secondary)
+    private var aboutSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("О VoiceTuT").font(.system(size: 14, weight: .semibold))
+            LabeledContent("Версия", value: BuildInfo.version)
+            LabeledContent("Коммит") {
+                Text(BuildInfo.commit)
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
         }
     }
 
@@ -185,34 +459,32 @@ struct MainView: View {
                         .font(.system(size: 10)).foregroundColor(.green)
                         .transition(.opacity)
                 }
-                if !app.history.isEmpty {
-                    Button("Очистить") { app.clearHistory() }
+                if app.history.contains(where: { $0.recoveryFile == nil }) {
+                    Button("Очистить текст") { confirmsHistoryClear = true }
                         .buttonStyle(.plain).font(.system(size: 10)).foregroundColor(.secondary)
+                        .disabled(!app.canRetryHistory)
                 }
             }
             .animation(.easeInOut(duration: 0.2), value: copiedHistoryID)
+            .confirmationDialog("Удалить распознанный текст из истории?", isPresented: $confirmsHistoryClear) {
+                Button("Удалить текст", role: .destructive) { app.clearHistory() }
+            }
 
             if app.history.isEmpty {
                 Text("После первой диктовки распознанный текст появится здесь. Клик = копировать.")
                     .font(.system(size: 10)).foregroundColor(.secondary)
                     .padding(.vertical, 6)
             } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 4) {
-                        ForEach(app.history) { entry in
-                            historyRow(entry)
-                        }
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    ForEach(app.history) { entry in
+                        historyRow(entry)
                     }
-                    .padding(4)
                 }
-                .frame(height: 120)
-                .background(Color.black.opacity(0.04))
-                .cornerRadius(5)
             }
         }
     }
 
-    func historyRow(_ entry: HistoryEntry) -> some View {
+    private func historyRow(_ entry: HistoryEntry) -> some View {
         let isCopied = copiedHistoryID == entry.id
         let timeStr = DateFormatter.localizedString(from: entry.timestamp, dateStyle: .none, timeStyle: .short)
         return HStack(alignment: .top, spacing: 6) {
@@ -220,35 +492,63 @@ struct MainView: View {
                 .font(.system(size: 9, design: .monospaced))
                 .foregroundColor(.secondary)
                 .frame(width: 36, alignment: .leading)
-            Text(entry.text)
-                .font(.system(size: 11))
-                .foregroundColor(isCopied ? .accentColor : .primary)
-                .lineLimit(2)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    app.copyHistory(entry)
-                    copiedHistoryID = entry.id
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                        if copiedHistoryID == entry.id { copiedHistoryID = nil }
+            if let audio = entry.audioURL {
+                if app.processingHistoryID == entry.id {
+                    HStack(spacing: 7) {
+                        ProgressView().controlSize(.small)
+                        Text("Распознаём речь…").font(.system(size: 11, weight: .semibold))
+                    }
+                    .foregroundStyle(PlanetTheme.accent)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    let hasFile = FileManager.default.isReadableFile(atPath: audio.path)
+                    let empty = app.emptyHistoryAudio.contains(entry.id)
+                    Text(!hasFile ? "Аудиофайл недоступен" : empty ? "В записи нет звука" : "Речь не распознана")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if hasFile && !empty {
+                        Button("Распознать повторно") { app.retryHistory(entry.id) }
+                            .buttonStyle(.borderless)
+                            .font(.system(size: 11))
+                            .disabled(!app.canRetryHistory)
                     }
                 }
-            Button(action: { editingEntry = entry }) {
-                Image(systemName: "pencil")
-                    .font(.system(size: 10))
-                    .foregroundColor(.secondary)
+            } else {
+                Text(entry.text)
+                    .font(.system(size: 11))
+                    .foregroundColor(isCopied ? .accentColor : .primary)
+                    .lineLimit(page == .dictation ? 3 : nil)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .onTapGesture { copyHistoryRow(entry) }
+                Button(action: { editingEntry = entry }) {
+                    Image(systemName: "pencil")
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Исправить и обучить словарь")
+                Button {
+                    copyHistoryRow(entry)
+                } label: {
+                    Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 12))
+                        .foregroundColor(isCopied ? .green : .secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isCopied ? "Скопировано" : "Скопировать диктовку")
             }
-            .buttonStyle(.plain)
-            .help("Исправить и обучить словарь")
-            Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
-                .font(.system(size: 10))
-                .foregroundColor(isCopied ? .green : .secondary)
         }
         .padding(.vertical, 3)
         .padding(.horizontal, 4)
-        .sheet(item: $editingEntry) { entry in
-            EditHistorySheet(entry: entry) { editingEntry = nil }
-                .frame(width: 460, height: 320)
+    }
+
+    private func copyHistoryRow(_ entry: HistoryEntry) {
+        app.copyHistory(entry)
+        copiedHistoryID = entry.id
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            if copiedHistoryID == entry.id { copiedHistoryID = nil }
         }
     }
 
@@ -259,7 +559,7 @@ struct MainView: View {
     var logSection: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Text("Лог").font(.system(size: 12, weight: .semibold))
+                Text("Журнал событий").font(.system(size: 12, weight: .semibold))
                 Spacer()
                 if copiedID != nil {
                     Text("скопировано ✓")
@@ -331,14 +631,16 @@ final class HoldView: NSView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func draw(_ dirtyRect: NSRect) {
-        let bg: NSColor = isDown ? .systemRed : .controlAccentColor
+        let bg = isDown
+            ? NSColor(srgbRed: 0.94, green: 0.68, blue: 0.89, alpha: 1)
+            : NSColor(srgbRed: 0.83, green: 0.75, blue: 1, alpha: 1)
         bg.setFill()
         NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
 
-        let title = isDown ? "● Отпусти для остановки" : "🎙  Зажми и говори"
+        let title = isDown ? "Отпусти для остановки" : "Зажми и говори"
         let attrs: [NSAttributedString.Key: Any] = [
-            .foregroundColor: NSColor.white,
-            .font: NSFont.systemFont(ofSize: 13, weight: .medium),
+            .foregroundColor: NSColor(srgbRed: 0.10, green: 0.07, blue: 0.17, alpha: 1),
+            .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
         ]
         let sz = (title as NSString).size(withAttributes: attrs)
         let pt = NSPoint(x: (bounds.width - sz.width) / 2,
@@ -370,7 +672,7 @@ struct VocabularySection: View {
                     .font(.system(size: 10)).foregroundColor(.secondary)
             }
 
-            Text("Бренды, имена, продукты, которые Whisper всё время слышит неправильно. «Алиасы» — варианты, которые он выдаёт; заменяются на каноническое написание.")
+            Text("Добавь нужное написание и варианты, которые появляются при диктовке.")
                 .font(.system(size: 10)).foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -394,7 +696,7 @@ struct VocabularySection: View {
             }
 
             if vocab.terms.isEmpty {
-                Text("Пока пусто. Добавь термины — Whisper начнёт писать их правильно.")
+                Text("Здесь появятся добавленные термины и выученные варианты.")
                     .font(.system(size: 10)).foregroundColor(.secondary)
                     .padding(.vertical, 4)
             } else {
@@ -405,8 +707,9 @@ struct VocabularySection: View {
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(term.canonical)
                                         .font(.system(size: 11, weight: .medium))
-                                    if !term.aliases.isEmpty {
-                                        Text(term.aliases.joined(separator: ", "))
+                                    let aliases = term.aliases + (term.contextAliases ?? [])
+                                    if !aliases.isEmpty {
+                                        Text(aliases.joined(separator: ", "))
                                             .font(.system(size: 10))
                                             .foregroundColor(.secondary)
                                             .lineLimit(2)
@@ -434,133 +737,7 @@ struct VocabularySection: View {
     }
 }
 
-// MARK: - LLM polish settings
-
-struct PolishSection: View {
-    @State private var enabled = false
-    @State private var apiKey = ""
-    @State private var model = "gpt-4o-mini"
-    @State private var instruction = ""
-    @State private var minLength: Double = 80
-    @State private var saved = false
-
-    private let modelOptions = ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini"]
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("Полировка текста (LLM)").font(.system(size: 12, weight: .semibold))
-                Spacer()
-                if saved {
-                    Text("сохранено ✓").font(.system(size: 10)).foregroundColor(.green)
-                }
-            }
-
-            Toggle(isOn: $enabled) {
-                Text("Прогонять через GPT после Whisper")
-                    .font(.system(size: 11))
-            }
-            .toggleStyle(.switch)
-            .controlSize(.small)
-            .onChange(of: enabled) { _, _ in persist() }
-
-            Text("Расставит запятые, разобьёт на абзацы, уберёт слова-паразиты. Смысл и стиль не трогает.")
-                .font(.system(size: 10)).foregroundColor(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            HStack(spacing: 6) {
-                Text("OpenAI API Key:")
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
-                    .frame(width: 110, alignment: .leading)
-                SecureField("sk-…", text: $apiKey)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 11))
-                    .onSubmit { persist() }
-            }
-
-            HStack(spacing: 6) {
-                Text("Модель:")
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
-                    .frame(width: 110, alignment: .leading)
-                Picker("", selection: $model) {
-                    ForEach(modelOptions, id: \.self) { Text($0).tag($0) }
-                }
-                .pickerStyle(.menu)
-                .frame(maxWidth: 200)
-                .onChange(of: model) { _, _ in persist() }
-            }
-
-            HStack(spacing: 6) {
-                Text("Мин. длина:")
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
-                    .frame(width: 110, alignment: .leading)
-                Slider(value: $minLength, in: 20...300, step: 10) { editing in
-                    if !editing { persist() }
-                }
-                Text("\(Int(minLength)) симв.")
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundColor(.secondary)
-                    .frame(width: 56, alignment: .trailing)
-            }
-
-            Text("Короткие фразы не уходят в облако — остаются 100% локальными.")
-                .font(.system(size: 10)).foregroundColor(.secondary)
-
-            HStack(spacing: 8) {
-                Image(systemName: "info.circle")
-                    .font(.system(size: 10))
-                    .foregroundColor(.secondary)
-                Text("⇧ Shift при зажатии хоткея = эта диктовка без полировки")
-                    .font(.system(size: 10)).foregroundColor(.secondary)
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Дополнительная инструкция (опционально):")
-                    .font(.system(size: 10))
-                    .foregroundColor(.secondary)
-                TextEditor(text: $instruction)
-                    .font(.system(size: 11))
-                    .frame(height: 50)
-                    .padding(4)
-                    .background(Color.black.opacity(0.04))
-                    .cornerRadius(5)
-            }
-
-            Button("Сохранить") { persist() }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-        }
-        .onAppear(perform: load)
-    }
-
-    private func load() {
-        let s = Polisher.loadSettings()
-        enabled = s.enabled
-        apiKey = s.apiKey
-        model = s.model.isEmpty ? "gpt-4o-mini" : s.model
-        instruction = s.customInstruction
-        minLength = Double(s.minLength)
-    }
-
-    private func persist() {
-        Polisher.saveSettings(.init(
-            enabled: enabled,
-            apiKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
-            model: model,
-            customInstruction: instruction,
-            minLength: Int(minLength)
-        ))
-        saved = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-            saved = false
-        }
-    }
-}
-
-// MARK: - Candidates section — auto-populated by Polisher
+// MARK: - Vocabulary candidates for manual review
 
 struct CandidatesSection: View {
     @ObservedObject private var vocab = Vocabulary.shared
@@ -578,12 +755,12 @@ struct CandidatesSection: View {
                 }
             }
 
-            Text("Polisher (и твои правки в истории) автоматически собирают сюда термины. Подтверди — попадёт в словарь, отклони — пропадёт.")
+            Text("Проверь близкие совпадения из контекста и варианты из исправлений в истории. Подтверждённое написание попадёт в словарь.")
                 .font(.system(size: 10)).foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
             if vocab.candidates.isEmpty {
-                Text("Пока пусто. Подключи OpenAI ключ и продиктуй абзац — кандидаты появятся.")
+                Text("Здесь появятся варианты для проверки.")
                     .font(.system(size: 10)).foregroundColor(.secondary)
                     .padding(.vertical, 4)
             } else {
@@ -679,7 +856,7 @@ struct EditCandidateSheet: View {
             }
 
             VStack(alignment: .leading, spacing: 4) {
-                Text("Алиасы — что Whisper слышит (через запятую):")
+                Text("Варианты распознавания через запятую")
                     .font(.system(size: 10)).foregroundColor(.secondary)
                 TextField("чардж 5, telegram fcl, свифтюай", text: $aliasesText)
                     .textFieldStyle(.roundedBorder)
@@ -778,64 +955,42 @@ struct EditHistorySheet: View {
     }
 }
 
-// MARK: - Model section — выбор и скачивание модели Whisper
+// MARK: - Local context settings
 
-struct ModelSection: View {
-    @ObservedObject private var manager = ModelManager.shared
-    @State private var showOnboarding = false
+struct ContextSection: View {
+    @AppStorage(WindowContext.preferenceKey) private var useWindowContext = false
+    @AppStorage(Vocabulary.contextLearningKey) private var learnFromContext = true
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("Модель распознавания")
-                    .font(.system(size: 12, weight: .semibold))
-                Spacer()
-                if manager.isDownloading, let m = manager.downloadingModel {
-                    Text("\(m.displayName) · \(Int(manager.downloadProgress * 100))%")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundColor(.accentColor)
-                }
-            }
-
-            HStack(alignment: .top, spacing: 10) {
-                ZStack {
-                    Circle()
-                        .fill(manager.isModelAvailable(manager.currentModel) ? Color.green.opacity(0.18) : Color.orange.opacity(0.18))
-                        .frame(width: 32, height: 32)
-                    Image(systemName: manager.isModelAvailable(manager.currentModel) ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                        .font(.system(size: 14))
-                        .foregroundColor(manager.isModelAvailable(manager.currentModel) ? .green : .orange)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(manager.currentModel.displayName)
-                        .font(.system(size: 12, weight: .medium))
-                    Text(manager.currentModel.summary)
-                        .font(.system(size: 10))
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer()
-                Button(action: { showOnboarding = true }) {
-                    Text("Сменить")
-                        .font(.system(size: 10))
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-            }
-
-            if manager.isDownloading {
-                ProgressView(value: manager.downloadProgress)
-            }
-
-            if let err = manager.downloadError {
-                Text(err)
-                    .font(.system(size: 10))
-                    .foregroundColor(.red)
-            }
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Контекст и словарь").font(.system(size: 14, weight: .semibold))
+            Toggle("Учитывать контекст активного окна", isOn: $useWindowContext)
+                .toggleStyle(.checkbox)
+            Toggle("Автоматически пополнять словарь", isOn: $learnFromContext)
+                .toggleStyle(.checkbox)
+                .disabled(!useWindowContext)
         }
-        .sheet(isPresented: $showOnboarding) {
-            OnboardingView { showOnboarding = false }
-                .frame(width: 520)
+    }
+}
+
+struct ScreenContextOptions: View {
+    @AppStorage(VisualWindowContext.preferenceKey) private var selection = ""
+    @AppStorage(VisualWindowContext.previousChromeKey) private var previousChromeEnabled = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Picker("Распознавать текст на снимке", selection: Binding(
+                get: { VisualWindowContext.Mode(selection: selection, previousChromeEnabled: previousChromeEnabled) },
+                set: { selection = $0.rawValue }
+            )) {
+                Text("Выкл.").tag(VisualWindowContext.Mode.off)
+                Text("Только Chrome").tag(VisualWindowContext.Mode.chrome)
+                Text("Активное окно").tag(VisualWindowContext.Mode.allWindows)
+            }
+            .pickerStyle(.segmented)
+            Text("При включённом контексте VoiceTuT использует один кадр активного окна. Снимок и текст обрабатываются на Mac.")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
         }
     }
 }

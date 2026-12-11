@@ -4,65 +4,25 @@ import SwiftUI
 
 @MainActor
 class AppDelegate: NSObject, NSApplicationDelegate {
+    let updates = AppUpdates(installed: BuildInfo.version)
     private var mainWindow: NSWindow?
     private var statusItem: NSStatusItem?
     private var recordingObserver: AnyCancellable?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
-        NSApp.applicationIconImage = makeIcon()
+        NSApp.applicationIconImage = PlanetTheme.icon ?? makeIcon()
         _ = AppState.shared
         _ = Pill.shared
-        _ = ModelManager.shared
 
         installStatusItem()
+        updates.start()
 
         recordingObserver = AppState.shared.$isRecording
             .receive(on: RunLoop.main)
             .sink { [weak self] rec in self?.updateStatusIcon(recording: rec) }
 
-        // Первый запуск или модель удалена — показать онбординг.
-        // Иначе сразу открыть главное окно, чтобы оператор видел настройки,
-        // выбор модели, словарь и т.д. (раньше окно открывалось только по клику
-        // на иконку в меню-баре — казалось, что «всё пропало»).
-        if ModelManager.shared.needsOnboarding() {
-            showOnboarding()
-        } else {
-            // На следующем тике runloop, когда приложение уже активно — иначе окно
-            // создаётся, но не выводится на экран (onscreen=false).
-            DispatchQueue.main.async { [weak self] in
-                NSApp.activate(ignoringOtherApps: true)
-                self?.showWindow()
-            }
-        }
-    }
-
-    private var onboardingWindow: NSWindow?
-
-    func showOnboarding() {
-        if let w = onboardingWindow {
-            w.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            return
-        }
-        let ctrl = NSHostingController(rootView: OnboardingView { [weak self] in
-            self?.onboardingWindow?.close()
-            self?.onboardingWindow = nil
-        })
-        ctrl.view.frame = NSRect(x: 0, y: 0, width: 520, height: 460)
-        let w = NSPanel(
-            contentRect: ctrl.view.frame,
-            styleMask: [.titled, .closable],
-            backing: .buffered,
-            defer: false
-        )
-        w.title = "VoiceTuT — настройка модели"
-        w.contentViewController = ctrl
-        w.isReleasedWhenClosed = false
-        w.center()
-        w.makeKeyAndOrderFront(nil)
-        onboardingWindow = w
-        NSApp.activate(ignoringOtherApps: true)
+        DispatchQueue.main.async { [weak self] in self?.showWindow() }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { false }
@@ -112,15 +72,45 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: "Открыть VoiceTuT", action: #selector(showWindow), keyEquivalent: "o")
             .target = self
         menu.addItem(NSMenuItem.separator())
-        let status = AppState.shared.isRecording ? "● Запись…" : "Готов"
+        let app = AppState.shared
+        let status = app.isRecording ? "● Запись…" : app.inFlightCount > 0 ? "Распознавание…" : "Готов"
         let info = NSMenuItem(title: status, action: nil, keyEquivalent: "")
         info.isEnabled = false
         menu.addItem(info)
+        if app.inFlightCount > 0 {
+            menu.addItem(withTitle: "Отменить распознавание", action: #selector(cancelRecognition), keyEquivalent: "")
+                .target = self
+        }
+        menu.addItem(withTitle: "Открыть папку восстановления", action: #selector(openRecovery), keyEquivalent: "")
+            .target = self
         menu.addItem(NSMenuItem.separator())
         menu.addItem(withTitle: "Выйти", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem?.menu = menu
         button.performClick(nil)
         statusItem?.menu = nil
+    }
+
+    @objc private func cancelRecognition() {
+        AppState.shared.cancelProcessing()
+    }
+
+    @objc private func openRecovery() {
+        let directory = Recorder.recoveryDirectory
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            NSWorkspace.shared.open(directory)
+        } catch {
+            AppState.shared.log("Не удалось открыть папку восстановления")
+        }
+    }
+
+    func checkForUpdates() {
+        let app = AppState.shared
+        if !app.isRecording && app.inFlightCount == 0 {
+            showWindow()
+        }
+        updates.checkManually()
     }
 
     @objc func showWindow() {
@@ -131,8 +121,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        let ctrl = NSHostingController(rootView: ContentView())
-        ctrl.view.frame = NSRect(x: 0, y: 0, width: 440, height: 580)
+        let ctrl = NSHostingController(rootView: ContentView(updates: updates))
+        ctrl.view.frame = NSRect(x: 0, y: 0, width: 900, height: 680)
 
         // Обычный NSWindow, НЕ NSPanel: у панелей особая семантика показа,
         // из-за которой окно не выходило на экран при открытии на старте
@@ -143,7 +133,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: false
         )
-        w.title = "VoiceTuT"
+        w.title = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "VoiceTuT"
+        w.appearance = NSAppearance(named: .darkAqua)
+        w.contentMinSize = NSSize(width: 650, height: 490)
         w.contentViewController = ctrl
         w.isReleasedWhenClosed = false
         w.isMovableByWindowBackground = true

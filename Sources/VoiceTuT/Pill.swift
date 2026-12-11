@@ -23,32 +23,89 @@ enum PillPhase: Equatable {
 
 final class PillState: ObservableObject {
     @MainActor @Published var phase: PillPhase = .idle
-    @MainActor @Published var cloudInFlight: Bool = false
-    @MainActor @Published var offline: Bool = false
-    @MainActor @Published var willSkipPolish: Bool = false
-    @MainActor @Published var queueCount: Int = 0  // background jobs (whisper/polish) still processing
+    @MainActor @Published var queueCount: Int = 0
 }
 
 // MARK: - Floating panel
 
+enum IndicatorPreferences {
+    static let diameterKey = "v2.indicator.diameter"
+    static let defaultDiameter = 46.0
+    static let diameterRange = 32.0...108.0
+    static let dragEnabledKey = "v2.indicator.dragEnabled"
+    static let behindWindowsKey = "v2.indicator.behindWindowsWhenIdle"
+
+    static func validDiameter(_ value: Double) -> CGFloat {
+        guard value.isFinite else { return defaultDiameter }
+        return min(max(value, diameterRange.lowerBound), diameterRange.upperBound)
+    }
+
+    static var diameter: CGFloat {
+        validDiameter(UserDefaults.standard.object(forKey: diameterKey) as? Double ?? defaultDiameter)
+    }
+
+    static var behindWindowsWhenIdle: Bool {
+        UserDefaults.standard.bool(forKey: behindWindowsKey)
+    }
+
+    static var dragEnabled: Bool {
+        UserDefaults.standard.object(forKey: dragEnabledKey) as? Bool ?? true
+    }
+}
+
+private final class IndicatorHostingView<Content: View>: NSHostingView<Content> {
+    private var grab: (pointer: NSPoint, origin: NSPoint)?
+    var isTrackingDrag: Bool { grab != nil }
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        let dx = local.x - bounds.midX
+        let dy = local.y - bounds.midY
+        let radius = min(bounds.width, bounds.height) / 2
+        // Route the entire orb to this view, including its SwiftUI icon and label.
+        return dx * dx + dy * dy <= radius * radius ? self : nil
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard IndicatorPreferences.dragEnabled, let window else { return }
+        grab = (window.convertPoint(toScreen: event.locationInWindow), window.frame.origin)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard IndicatorPreferences.dragEnabled, let grab, let window else { return }
+        let pointer = NSEvent.mouseLocation
+        window.setFrameOrigin(NSPoint(x: grab.origin.x + pointer.x - grab.pointer.x,
+                                      y: grab.origin.y + pointer.y - grab.pointer.y))
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        grab = nil
+    }
+}
+
 @MainActor
-final class Pill {
+final class Pill: NSObject, NSWindowDelegate {
     static let shared = Pill()
 
     let state = PillState()
     private let panel: NSPanel
-    private var hideWork: DispatchWorkItem?
+    private var hideTask: Task<Void, Never>?
+    private var isTrackingDrag: () -> Bool = { false }
+    private var keepOnTopTimer: Timer?
+    private static let positionPreferenceKey = "v2.indicator.position"
 
-    private init() {
+    private override init() {
+        let diameter = IndicatorPreferences.diameter
         panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 290, height: 64),
+            contentRect: NSRect(x: 0, y: 0, width: diameter, height: diameter),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
-        // CGShieldingWindowLevel — выше screensaver, выше full-screen apps,
-        // выше альтернативных оверлеев. Это самый верхний уровень для обычных приложений.
-        panel.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
+        super.init()
         panel.hidesOnDeactivate = false    // stays visible when Voice2 loses focus
         panel.backgroundColor = .clear
         panel.isOpaque = false
@@ -61,352 +118,259 @@ final class Pill {
             .stationary,
             .ignoresCycle,
         ]
-        panel.isMovableByWindowBackground = true  // drag to reposition
+        panel.isMovable = false
+        panel.isMovableByWindowBackground = false
         panel.isReleasedWhenClosed = false
 
-        let host = NSHostingView(rootView: PillView(state: state))
+        let view = PillView(state: state, isFloating: true, onDiameterChange: { [weak self] diameter in
+            self?.resize(to: diameter)
+        }, onWindowOrderChange: { [weak self] in
+            self?.updateWindowOrder()
+        })
+        let host = IndicatorHostingView(rootView: view.preferredColorScheme(.dark))
+        host.sizingOptions = []
         host.frame = panel.contentView!.bounds
         host.autoresizingMask = [.width, .height]
+        host.wantsLayer = true
+        host.layer?.backgroundColor = NSColor.clear.cgColor
         panel.contentView = host
+        isTrackingDrag = { [weak host] in host?.isTrackingDrag == true }
 
-        reposition()  // initial position only — dragging preserves position
+        restorePosition()
+        panel.delegate = self
 
-        // Пилюля персистентна: всегда на экране, в покое сворачивается в маленькую
-        // точку-микрофон. Так оператор всегда видит, где она и в каком состоянии.
-        panel.orderFrontRegardless()
-        startKeepOnTop()
+        updateWindowOrder()
     }
 
     func show() {
         cancelHide()
-        Task { @MainActor in self.state.phase = .recording(0) }
-        // No reposition() here — preserves user's dragged location
-        panel.orderFrontRegardless()
-        startKeepOnTop()
-    }
-
-    func setCloudInFlight(_ active: Bool) {
-        Task { @MainActor in
-            self.state.cloudInFlight = active
-            if active { self.panel.orderFrontRegardless() }
-        }
-    }
-
-    func setOffline(_ offline: Bool) {
-        Task { @MainActor in
-            self.state.offline = offline
-            if self.panel.isVisible { self.panel.orderFrontRegardless() }
-        }
-    }
-
-    func setWillSkipPolish(_ skip: Bool) {
-        Task { @MainActor in
-            self.state.willSkipPolish = skip
-            if self.panel.isVisible { self.panel.orderFrontRegardless() }
-        }
+        setPhase(.recording(0))
     }
 
     func setQueueCount(_ n: Int) {
-        Task { @MainActor in
-            let prev = self.state.queueCount
-            self.state.queueCount = max(0, n)
-            // Есть фоновая задача, а пилюля в покое — поднять в transcribing,
-            // чтобы оператор видел, что идёт обработка.
-            if self.state.queueCount > 0, case .idle = self.state.phase {
-                self.state.phase = .transcribing
-                self.panel.orderFrontRegardless()
-            }
-            // Очередь опустела и пилюля висит в пассивном transcribing — свернуть в покой.
-            if prev > 0 && self.state.queueCount == 0,
-               case .transcribing = self.state.phase {
-                self.hide()
-            }
+        let previous = state.queueCount
+        state.queueCount = max(0, n)
+        if state.queueCount > 0, case .idle = state.phase {
+            setPhase(.transcribing)
+        } else if previous > 0, state.queueCount == 0, case .transcribing = state.phase {
+            hide()
         }
     }
 
-    // Periodic re-front while the panel is shown — guards against other apps'
-    // high-level panels stealing the top spot.
-    private var rebrigingTimer: Timer?
-
-    private func startKeepOnTop() {
-        rebrigingTimer?.invalidate()
-        rebrigingTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            Task { @MainActor in
-                if self.panel.isVisible { self.panel.orderFrontRegardless() }
-            }
-        }
+    private func setPhase(_ phase: PillPhase) {
+        state.phase = phase
+        updateWindowOrder()
     }
 
-    private func stopKeepOnTop() {
-        rebrigingTimer?.invalidate()
-        rebrigingTimer = nil
+    private func updateWindowOrder() {
+        if case .idle = state.phase, IndicatorPreferences.behindWindowsWhenIdle {
+            keepOnTopTimer?.invalidate()
+            keepOnTopTimer = nil
+            panel.level = .normal
+            panel.orderBack(nil)
+        } else {
+            panel.level = .statusBar
+            if !isTrackingDrag() { panel.orderFrontRegardless() }
+            if keepOnTopTimer == nil {
+                keepOnTopTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+                    Task { @MainActor in
+                        guard let self, self.panel.level == .statusBar, self.panel.isVisible,
+                              !self.isTrackingDrag() else { return }
+                        self.panel.orderFrontRegardless()
+                    }
+                }
+            }
+        }
     }
 
     func update(seconds: Int) {
-        Task { @MainActor in self.state.phase = .recording(seconds) }
+        state.phase = .recording(seconds)
     }
 
     func showTranscribing() {
         cancelHide()
-        Task { @MainActor in self.state.phase = .transcribing }
-        panel.orderFrontRegardless()
+        setPhase(.transcribing)
     }
 
     func showResult(_ text: String) {
-        Task { @MainActor in self.state.phase = .done(text) }
-        panel.orderFrontRegardless()
+        setPhase(.done(text))
         scheduleHide()
     }
 
     func showError(_ msg: String) {
-        Task { @MainActor in self.state.phase = .error(msg) }
-        panel.orderFrontRegardless()
+        setPhase(.error(msg))
         scheduleHide()
     }
 
-    // "hide" теперь = свернуть в покоящуюся точку, НЕ убирать с экрана.
-    // Пилюля персистентна по требованию оператора — иначе непонятно, идёт запись или нет.
     func hide() {
         cancelHide()
-        Task { @MainActor in self.state.phase = .idle }
-        // Панель остаётся видимой; keepOnTop продолжает работать.
-        panel.orderFrontRegardless()
-    }
-
-    // Полное скрытие — на случай если когда-нибудь понадобится (сейчас не используется).
-    func hideCompletely() {
-        cancelHide()
-        stopKeepOnTop()
-        Task { @MainActor in self.state.phase = .idle }
-        panel.orderOut(nil)
+        setPhase(.idle)
     }
 
     private func scheduleHide() {
         cancelHide()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            Task { @MainActor in
-                if self.state.queueCount > 0 {
-                    // ещё есть фоновые задачи — оставляем пилюлю висеть в transcribing
-                    self.state.phase = .transcribing
-                    self.panel.orderFrontRegardless()
-                } else {
-                    self.hide()
-                }
+        hideTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(2.5))
+            } catch {
+                return
             }
+            guard let self, !Task.isCancelled else { return }
+            self.hideTask = nil
+            self.setPhase(self.state.queueCount > 0 ? .transcribing : .idle)
         }
-        hideWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
     }
 
     private func cancelHide() {
-        hideWork?.cancel()
-        hideWork = nil
+        hideTask?.cancel()
+        hideTask = nil
     }
 
-    private func reposition() {
+    func windowDidMove(_ notification: Notification) {
+        let origin = panel.frame.origin
+        UserDefaults.standard.set([Double(origin.x), Double(origin.y)], forKey: Self.positionPreferenceKey)
+    }
+
+    private func resize(to diameter: CGFloat) {
+        let current = panel.frame
+        guard current.width != diameter else { return }
+        let resized = CGRect(x: current.midX - diameter / 2, y: current.midY - diameter / 2,
+                             width: diameter, height: diameter)
+        let frame = panel.screen.map { clamped(resized, to: $0.visibleFrame) } ?? resized
+        panel.setFrame(frame, display: true)
+    }
+
+    private func clamped(_ frame: CGRect, to visible: CGRect) -> CGRect {
+        let x = min(max(frame.minX, visible.minX), max(visible.minX, visible.maxX - frame.width))
+        let y = min(max(frame.minY, visible.minY), max(visible.minY, visible.maxY - frame.height))
+        return CGRect(origin: CGPoint(x: x, y: y), size: frame.size)
+    }
+
+    private func restorePosition() {
+        if let coordinates = UserDefaults.standard.array(forKey: Self.positionPreferenceKey) as? [Double],
+           coordinates.count == 2, coordinates.allSatisfy(\.isFinite) {
+            let saved = CGRect(origin: CGPoint(x: coordinates[0], y: coordinates[1]), size: panel.frame.size)
+            if let screen = NSScreen.screens.first(where: { $0.visibleFrame.intersects(saved) }) {
+                panel.setFrameOrigin(clamped(saved, to: screen.visibleFrame).origin)
+                return
+            }
+        }
         guard let screen = NSScreen.main else { return }
-        let f = screen.visibleFrame
-        let x = f.midX - panel.frame.width / 2
-        let y = f.minY + 80
-        panel.setFrameOrigin(NSPoint(x: x, y: y))
+        let visible = screen.visibleFrame
+        panel.setFrameOrigin(NSPoint(x: visible.midX - panel.frame.width / 2, y: visible.minY + 80))
     }
 }
 
 // MARK: - SwiftUI view
 
 struct PillView: View {
-    @ObservedObject var state: PillState
+    static let opacityPreferenceKey = "v2.indicator.opacity"
+    static let opacityRange = 0.25...1.0
 
-    private var isIdle: Bool {
-        if case .idle = state.phase { return true }
-        return false
+    private static let designDiameter: CGFloat = 108
+    private var diameter: CGFloat { isFloating ? IndicatorPreferences.validDiameter(overlayDiameter) : 54 }
+    @ObservedObject var state: PillState
+    var isFloating = false
+    var onDiameterChange: ((CGFloat) -> Void)? = nil
+    var onWindowOrderChange: (() -> Void)? = nil
+    @AppStorage(IndicatorPreferences.diameterKey) private var overlayDiameter = IndicatorPreferences.defaultDiameter
+    @AppStorage(PillView.opacityPreferenceKey) private var overlayOpacity = 1.0
+    @AppStorage(IndicatorPreferences.behindWindowsKey) private var behindWindowsWhenIdle = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private enum Activity { case ready, recording, processing, done, error }
+
+    private var activity: Activity {
+        switch state.phase {
+        case .idle: state.queueCount > 0 ? .processing : .ready
+        case .recording: .recording
+        case .transcribing: .processing
+        case .done: .done
+        case .error: .error
+        }
     }
 
     var body: some View {
         ZStack {
-            if isIdle {
-                minimizedPill
-                    .transition(.scale(scale: 0.7).combined(with: .opacity))
-            } else {
-                pillContent
-                    .transition(.asymmetric(
-                        insertion: .scale(scale: 0.85).combined(with: .opacity),
-                        removal: .opacity
-                    ))
-            }
-        }
-        .animation(.spring(response: 0.25, dampingFraction: 0.8), value: state.phase)
-        // Иконка меняется не только по phase: отправка в облако и размер очереди —
-        // отдельные сигналы, по которым ведущий индикатор переключается. Анимируем и их,
-        // иначе смена «волны → отправка → кольцо» происходит рывком.
-        .animation(.spring(response: 0.25, dampingFraction: 0.8), value: state.cloudInFlight)
-        .animation(.spring(response: 0.25, dampingFraction: 0.8), value: state.queueCount)
-        .frame(width: 290, height: 64)
-    }
-
-    // Покоящаяся точка — всегда на экране, чтобы оператор видел где пилюля
-    // и что приложение живо. Серый микрофон = не записывает.
-    var minimizedPill: some View {
-        HStack {
-            Spacer()
-            ZStack {
-                Circle()
-                    .fill(.ultraThinMaterial)
-                    .overlay(Circle().strokeBorder(.white.opacity(0.12), lineWidth: 0.5))
-                    .frame(width: 40, height: 40)
-                    .shadow(color: .black.opacity(0.2), radius: 8, x: 0, y: 2)
-                Image(systemName: "mic")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundColor(.secondary)
-            }
-            Spacer()
-        }
-        .opacity(0.55)
-    }
-
-    var pillContent: some View {
-        HStack(spacing: 10) {
-            leadingIndicator
-            Text(label)
-                .font(.system(size: 13, weight: .semibold, design: .rounded))
-                .foregroundColor(.primary)
-                .lineLimit(2)
-            Spacer(minLength: 0)
-            queueBadge
-            skipHint
-        }
-        .padding(.horizontal, 12).padding(.vertical, 10)
-        .background(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(.ultraThinMaterial)
-                .shadow(color: .black.opacity(0.22), radius: 14, x: 0, y: 4)
-        )
-        .padding(.horizontal, 7).padding(.vertical, 5)
-        .opacity(0.80)
-    }
-
-    // MARK: - Activity — что пилюля ДЕЛАЕТ прямо сейчас
-
-    // Раньше три разных процесса сливались в одно «кольцо загрузки», и оно
-    // даже всплывало во время записи (если в фоне ещё крутилась прошлая диктовка).
-    // Теперь у каждого процесса — свой однозначный визуал:
-    //   • .recording  — микрофон открыт, идёт захват звука → пульсирующий МИКРОФОН
-    //   • .sending    — текст ушёл в OpenAI на полировку     → облако ↑ (ОТПРАВКА)
-    //   • .processing — локальный whisper распознаёт          → КОЛЬЦО загрузки
-    // Приоритет: запись всегда главнее (оператор должен видеть, что его слышат),
-    // затем отправка в облако, затем локальная обработка.
-    private enum Activity { case recording, sending, processing, done, error, idle }
-
-    private var activity: Activity {
-        switch state.phase {
-        case .recording:    return .recording
-        case .done:         return .done
-        case .error:        return .error
-        case .idle:         return state.queueCount > 0 ? .processing : .idle
-        case .transcribing: return state.cloudInFlight ? .sending : .processing
-        }
-    }
-
-    // Ведущий индикатор — единственный источник правды о текущем состоянии.
-    @ViewBuilder
-    var leadingIndicator: some View {
-        ZStack {
+            Circle().fill(rim.opacity(0.13))
             Circle()
-                .fill(accentColor.opacity(0.18))
-                .frame(width: 38, height: 38)
-            switch activity {
-            case .recording:
-                // Пульсирующий микрофон (как было до анимации волной) — идёт захват звука.
-                Image(systemName: "mic.fill")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(.red)
-                    .symbolEffect(.pulse, isActive: true)
-            case .sending:
-                // ОТПРАВКА — текст летит в облако на полировку.
-                Image(systemName: "icloud.and.arrow.up.fill")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundColor(.yellow)
-                    .symbolEffect(.pulse, isActive: true)
-            case .processing:
-                // КОЛЬЦО — локальное распознавание (реальная загрузка).
-                ProgressView()
-                    .controlSize(.small)
-                    .scaleEffect(0.9)
-            case .done:
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(.green)
-            case .error:
-                Image(systemName: "exclamationmark.circle.fill")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(.red)
-            case .idle:
-                Image(systemName: "mic")
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundColor(.secondary)
-            }
+                .fill(RadialGradient(colors: glass, center: UnitPoint(x: 0.34, y: 0.24),
+                                     startRadius: 0, endRadius: 72))
+                .overlay { Circle().strokeBorder(rim.opacity(0.46), lineWidth: 3) }
+                .padding(5)
+            Circle().strokeBorder(rim.opacity(0.23), lineWidth: 1)
+                .padding(10)
+            symbol
         }
+        .foregroundStyle(PlanetTheme.ink)
+        .frame(width: Self.designDiameter, height: Self.designDiameter)
+        .clipShape(Circle())
+        .scaleEffect(diameter / Self.designDiameter)
+        .frame(width: diameter, height: diameter)
+        .contentShape(Circle())
+        .opacity(isFloating ? overlayOpacity : 1)
+        .onChange(of: diameter) { _, diameter in onDiameterChange?(diameter) }
+        .onChange(of: behindWindowsWhenIdle) { onWindowOrderChange?() }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(status)
+        .help(status)
     }
 
-    private var accentColor: Color {
+    @ViewBuilder private var symbol: some View {
         switch activity {
-        case .recording:  return .red
-        case .sending:    return .yellow
-        case .processing: return .orange
-        case .done:       return .green
-        case .error:      return .red
-        case .idle:       return .secondary
-        }
-    }
-
-    // Сколько фоновых задач (Whisper/Polish) ещё крутится.
-    // Видим только при >= 2 — одна задача уже представлена основным состоянием.
-    @ViewBuilder
-    var queueBadge: some View {
-        if state.queueCount > 1 {
-            HStack(spacing: 2) {
-                Image(systemName: "tray.full.fill")
-                    .font(.system(size: 10, weight: .semibold))
-                Text("\(state.queueCount)")
-                    .font(.system(size: 11, weight: .semibold, design: .rounded))
-            }
-            .foregroundColor(.orange)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(Color.orange.opacity(0.18), in: Capsule())
-            .help("В очереди \(state.queueCount) записи")
-        }
-    }
-
-    // Подсказка справа: полировки не будет (оффлайн или Shift-skip).
-    // Это ортогонально активности — не подменяет волны/кольцо, висит сбоку
-    // мелкой серой иконкой. Прячем во время отправки (там уже видно облако).
-    @ViewBuilder
-    var skipHint: some View {
-        if (state.offline || state.willSkipPolish), activity != .sending {
-            Image(systemName: "icloud.slash")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundColor(.secondary)
-                .help(state.offline ? "Оффлайн — без полировки" : "Полировка пропущена для этой диктовки")
-        }
-    }
-
-    var label: String {
-        switch activity {
+        case .ready:
+            Image(systemName: "mic").font(.system(size: 32, weight: .light))
         case .recording:
-            if case .recording(let s) = state.phase { return "Запись \(s)с" }
-            return "Запись"
-        case .sending:    return "Отправка…"
-        case .processing: return "Распознаю…"
+            if case .recording(let seconds) = state.phase {
+                VStack(spacing: 5) {
+                    Image(systemName: "mic").font(.system(size: 23, weight: .light))
+                        .symbolEffect(.pulse, isActive: !reduceMotion)
+                    Text("\(seconds) с")
+                        .font(.system(size: 16, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                }
+            }
+        case .processing:
+            ProgressView().controlSize(.large).tint(rim)
         case .done:
-            if case .done(let t) = state.phase { return t.isEmpty ? "Готово ✓" : "\"\(String(t.prefix(38)))\"" }
-            return "Готово ✓"
+            Image(systemName: "checkmark").font(.system(size: 36, weight: .medium))
+                .foregroundStyle(Color(red: 0.81, green: 0.98, blue: 0.91))
         case .error:
-            if case .error(let m) = state.phase { return m }
-            return "Ошибка"
-        case .idle:       return ""
+            Image(systemName: "exclamationmark").font(.system(size: 30, weight: .medium))
+                .foregroundStyle(rim)
+        }
+    }
+
+    private var glass: [Color] {
+        switch activity {
+        case .recording: [Color(red: 0.77, green: 0.58, blue: 0.98).opacity(0.93),
+                          Color(red: 0.36, green: 0.18, blue: 0.59).opacity(0.89)]
+        case .done: [Color(red: 0.24, green: 0.36, blue: 0.39).opacity(0.89),
+                     Color(red: 0.13, green: 0.20, blue: 0.24).opacity(0.89)]
+        case .processing: [Color(red: 0.40, green: 0.38, blue: 0.68).opacity(0.88),
+                                     Color(red: 0.22, green: 0.17, blue: 0.34).opacity(0.88)]
+        default: [Color(red: 0.25, green: 0.21, blue: 0.36).opacity(0.9),
+                  Color(red: 0.14, green: 0.10, blue: 0.24).opacity(0.88)]
+        }
+    }
+
+    private var rim: Color {
+        switch activity {
+        case .done: Color(red: 0.65, green: 0.82, blue: 0.77)
+        case .error: Color(red: 0.98, green: 0.64, blue: 0.75)
+        case .recording: Color(red: 0.84, green: 0.66, blue: 0.99)
+        default: PlanetTheme.accent
+        }
+    }
+
+    private var status: String {
+        switch activity {
+        case .ready: "Готов к диктовке"
+        case .recording: "Идёт запись"
+        case .processing: "Распознаём речь"
+        case .done: "Диктовка готова"
+        case .error:
+            if case .error(let message) = state.phase { message } else { "Ошибка" }
         }
     }
 }

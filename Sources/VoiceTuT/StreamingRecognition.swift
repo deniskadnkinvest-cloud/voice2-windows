@@ -74,6 +74,7 @@ final class StreamingRecognition: @unchecked Sendable {
         do {
             try process.run()
         } catch {
+            exited.leave()
             Self.diagnostics.error("TinyASR helper failed to launch (code \((error as NSError).code, privacy: .public))")
             return nil
         }

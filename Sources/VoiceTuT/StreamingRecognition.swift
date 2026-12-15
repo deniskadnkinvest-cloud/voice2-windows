@@ -24,7 +24,7 @@ final class StreamingRecognition: @unchecked Sendable {
 
     private static let diagnostics = Logger(subsystem: "com.voicetut.local", category: "dictation")
     private var inputClosed = false
-    private var result: Task<String?, Never>?
+    private let result = AsyncStream<String?>.makeStream(bufferingPolicy: .bufferingOldest(1))
 
     private struct Runtime {
         let executable: URL
@@ -68,6 +68,9 @@ final class StreamingRecognition: @unchecked Sendable {
         process.standardInput = input
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
+        let exited = DispatchGroup()
+        exited.enter()
+        process.terminationHandler = { _ in exited.leave() }
         do {
             try process.run()
         } catch {
@@ -77,21 +80,20 @@ final class StreamingRecognition: @unchecked Sendable {
 
         let reader = output.fileHandleForReading
         let worker = process
-        result = Task {
-            await withCheckedContinuation { continuation in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    let bytes = try? reader.readToEnd()
-                    worker.waitUntilExit()
-                    let status = worker.terminationStatus
-                    guard status == 0 else {
-                        Self.diagnostics.error("TinyASR helper ended with status \(status, privacy: .public)")
-                        continuation.resume(returning: nil)
-                        return
-                    }
-                    let text = Self.transcript(bytes)
-                    if text == nil { Self.diagnostics.notice("TinyASR helper produced no usable text") }
-                    continuation.resume(returning: text)
+        let result = self.result.continuation
+        let queue = DispatchQueue.global(qos: .userInitiated)
+        queue.async {
+            let bytes = try? reader.readToEnd()
+            exited.notify(queue: queue) {
+                let status = worker.terminationStatus
+                let text = status == 0 ? Self.transcript(bytes) : nil
+                if status != 0 {
+                    Self.diagnostics.error("TinyASR helper ended with status \(status, privacy: .public)")
+                } else if text == nil {
+                    Self.diagnostics.notice("TinyASR helper produced no usable text")
                 }
+                result.yield(text)
+                result.finish()
             }
         }
     }
@@ -122,6 +124,7 @@ final class StreamingRecognition: @unchecked Sendable {
 
     func cancel() {
         markFailure(.cancelled)
+        result.continuation.finish()
         stopWorker()
         inputQueue.async { self.closeInput() }
     }
@@ -135,13 +138,19 @@ final class StreamingRecognition: @unchecked Sendable {
             }
         }
         let timeout = DispatchWorkItem { [weak self] in
-            guard let self, self.process.isRunning else { return }
+            guard let self else { return }
             self.markFailure(.timeout)
+            self.result.continuation.finish()
             self.stopWorker()
         }
         DispatchQueue.global().asyncAfter(deadline: .now() + timeoutSeconds, execute: timeout)
-        let text = await result?.value
-        timeout.cancel()
+        defer { timeout.cancel() }
+        let text = await withTaskCancellationHandler {
+            var iterator = result.stream.makeAsyncIterator()
+            return await iterator.next() ?? nil
+        } onCancel: {
+            self.cancel()
+        }
         if let failure = inputLock.withLock({ failure }) {
             Self.diagnostics.notice("TinyASR interrupted: \(failure.rawValue, privacy: .public)")
             return nil

@@ -80,6 +80,7 @@ struct MainView: View {
                         MicrophoneSection().planetCard()
                         permSection.planetCard()
                         ContextSection().planetCard()
+                        WhisperReviewSettings().planetCard()
                         aboutSection.planetCard()
                     }
                 }
@@ -94,6 +95,10 @@ struct MainView: View {
         .sheet(item: $editingEntry) { entry in
             EditHistorySheet(entry: entry) { editingEntry = nil }
                 .frame(width: 460, height: 320)
+        }
+        .sheet(item: $reviewingEntry) { entry in
+            WhisperReviewSheet(entry: entry) { reviewingEntry = nil }
+                .frame(width: 560, height: 440)
         }
     }
 
@@ -448,6 +453,7 @@ struct MainView: View {
 
     @State private var copiedHistoryID: UUID? = nil
     @State private var editingEntry: HistoryEntry? = nil
+    @State private var reviewingEntry: HistoryEntry? = nil
 
     var historySection: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -468,6 +474,10 @@ struct MainView: View {
             .animation(.easeInOut(duration: 0.2), value: copiedHistoryID)
             .confirmationDialog("Удалить распознанный текст из истории?", isPresented: $confirmsHistoryClear) {
                 Button("Удалить текст", role: .destructive) { app.clearHistory() }
+            } message: {
+                if app.history.contains(where: { $0.whisperAudio != nil }) {
+                    Text("Аудио, которое ожидает сверки с Whisper, тоже удалится.")
+                }
             }
 
             if app.history.isEmpty {
@@ -522,6 +532,25 @@ struct MainView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
                     .onTapGesture { copyHistoryRow(entry) }
+                if entry.whisperComparison != nil {
+                    Button { reviewingEntry = entry } label: {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .foregroundStyle(.orange)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Посмотреть возможные расхождения")
+                    .help("Whisper услышал иначе")
+                } else if entry.whisperReviewFailed == true {
+                    Image(systemName: "exclamationmark.circle")
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("Не удалось сверить запись с Whisper")
+                        .help("Сверка не удалась. Аудио в папке восстановления.")
+                } else if entry.whisperAudio != nil {
+                    Image(systemName: "clock")
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("Ожидает сверки с Whisper")
+                        .help("Ожидает сверки с Whisper")
+                }
                 Button(action: { editingEntry = entry }) {
                     Image(systemName: "pencil")
                         .font(.system(size: 10))

@@ -10,12 +10,18 @@ struct LogEntry: Identifiable {
 
 struct HistoryEntry: Identifiable, Codable {
     var id = UUID()
-    let text: String
+    var text: String
     let timestamp: Date
     var recoveryFile: UUID?
+    var whisperAudio: UUID?
+    var whisperComparison: WhisperComparison?
+    var whisperReviewFailed: Bool?
 
-    var audioURL: URL? {
-        recoveryFile.map { Recorder.recoveryDirectory.appendingPathComponent($0.uuidString + ".wav") }
+    var audioURL: URL? { Self.audioURL(for: recoveryFile) }
+    var whisperAudioURL: URL? { Self.audioURL(for: whisperAudio) }
+
+    private static func audioURL(for id: UUID?) -> URL? {
+        id.map { Recorder.recoveryDirectory.appendingPathComponent($0.uuidString + ".wav") }
     }
 }
 
@@ -36,6 +42,7 @@ final class AppState: ObservableObject {
 
     private let diagnostics = Logger(subsystem: "com.voicetut.local", category: "dictation")
     private var processingTask: Task<Void, Never>?
+    private var whisperReviewTask: Task<Void, Never>?
     private var processingRecording: Recorder.Recording?
     private var contextTask: Task<WindowContext.Capture?, Never>?
     private var pasteDestinationTask: Task<WindowContext.Destination?, Never>?
@@ -98,6 +105,8 @@ final class AppState: ObservableObject {
             return entry.id
         })
 
+        whisperReviewSettingChanged()
+
         // Synchronous checks — run before SwiftUI renders the first frame
         // so badges are correct on launch without any flicker.
         micOK    = AVAudioApplication.shared.recordPermission == .granted
@@ -153,6 +162,7 @@ final class AppState: ObservableObject {
             return
         }
         let gen = generation
+        whisperReviewTask?.cancel()
         guard recorder.start(device: { self.resolveInputDevice() }, onCaptureFailure: { [weak self] in
             Task { @MainActor in
                 guard let self, self.generation == gen, self.isRecording else { return }
@@ -162,6 +172,7 @@ final class AppState: ObservableObject {
         }) else {
             Pill.shared.showError("Ошибка аудио")
             log("❌ Не удалось запустить запись")
+            scheduleWhisperReview()
             return
         }
 
@@ -206,6 +217,7 @@ final class AppState: ObservableObject {
 
         guard let recording = recorder.stop() else {
             Pill.shared.hide()
+            scheduleWhisperReview()
             return
         }
 
@@ -237,6 +249,7 @@ final class AppState: ObservableObject {
     }
 
     private func process(_ recording: Recorder.Recording, historyID: UUID, generation: Int?) {
+        whisperReviewTask?.cancel()
         processingHistoryID = historyID
         inFlightCount = 1
         Pill.shared.setQueueCount(inFlightCount)
@@ -294,7 +307,8 @@ final class AppState: ObservableObject {
                 self.log("Распознавание завершено · TinyASR")
                 self.diagnostics.notice("TinyASR completed")
             }
-            if await self.finishJob(recognized: raw, gen: generation, historyID: historyID) {
+            if await self.finishJob(recognized: raw, gen: generation, historyID: historyID),
+               await self.history.first(where: { $0.id == historyID })?.whisperAudio == nil {
                 try? FileManager.default.removeItem(at: recording.url)
             }
         }
@@ -325,6 +339,7 @@ final class AppState: ObservableObject {
         pasteDestinationTask?.cancel()
         pasteDestinationTask = nil
         diagnostics.notice("Processing ended")
+        scheduleWhisperReview()
     }
 
     nonisolated private func awaitWithinDeadline<Result: Sendable>(
@@ -381,7 +396,8 @@ final class AppState: ObservableObject {
             return false
         }
 
-        guard completeHistory(historyID, text: clean) else { return false }
+        let review = isLatest && WhisperReviewRuntime.isEnabled && WhisperReviewRuntime.installed != nil
+        guard completeHistory(historyID, text: clean, review: review) else { return false }
         UsageTracker.shared.addWords(from: clean)
         let used = UsageTracker.shared.wordsThisMonth
         let limit = UsageTracker.freeLimit
@@ -561,7 +577,7 @@ final class AppState: ObservableObject {
         } catch {
             return
         }
-        let existing = Set(history.compactMap(\.recoveryFile))
+        let existing = Set(history.flatMap { [$0.recoveryFile, $0.whisperAudio].compactMap { $0 } })
         let recoveries = files.compactMap { file -> HistoryEntry? in
             guard file.pathExtension == "wav",
                   let id = UUID(uuidString: file.deletingPathExtension().lastPathComponent),
@@ -577,34 +593,111 @@ final class AppState: ObservableObject {
         UserDefaults.standard.set(true, forKey: key)
     }
 
-    private func completeHistory(_ id: UUID, text: String) -> Bool {
+    private func completeHistory(_ id: UUID, text: String, review: Bool) -> Bool {
         guard let index = history.firstIndex(where: { $0.id == id && $0.recoveryFile != nil }) else { return false }
-        history[index] = HistoryEntry(id: id, text: text, timestamp: history[index].timestamp)
-        var remaining = historyLimit - 1
-        history.removeAll { entry in
-            guard entry.id != id, entry.recoveryFile == nil else { return false }
-            guard remaining > 0 else { return true }
-            remaining -= 1
-            return false
-        }
+        let entry = history[index]
+        history[index] = HistoryEntry(id: id, text: text, timestamp: entry.timestamp,
+                                      whisperAudio: review ? entry.recoveryFile : nil)
+        trimHistory(keeping: id)
         saveHistory()
         return true
     }
 
+    private func trimHistory(keeping id: UUID) {
+        var remaining = historyLimit - 1
+        history.removeAll { entry in
+            guard entry.id != id, entry.recoveryFile == nil, entry.whisperAudio == nil else { return false }
+            guard remaining > 0 else { return true }
+            remaining -= 1
+            return false
+        }
+    }
+
+    func whisperReviewSettingChanged() {
+        let enabled = WhisperReviewRuntime.isEnabled
+        WhisperModelDownload.shared.update(enabled: enabled) { [weak self] in
+            self?.scheduleWhisperReview()
+        }
+        if enabled {
+            scheduleWhisperReview()
+        } else {
+            whisperReviewTask?.cancel()
+        }
+    }
+
+    private func scheduleWhisperReview() {
+        guard whisperReviewTask == nil, canRetryHistory, WhisperReviewRuntime.isEnabled,
+              WhisperModelDownload.shared.isReady, let runtime = WhisperReviewRuntime.installed,
+              let entry = history.last(where: { $0.whisperAudio != nil && $0.whisperReviewFailed != true }),
+              let audio = entry.whisperAudioURL else { return }
+
+        whisperReviewTask = Task { [weak self] in
+            defer {
+                self?.whisperReviewTask = nil
+                self?.scheduleWhisperReview()
+            }
+            do {
+                try await Task.sleep(for: .seconds(3))
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled, self.canRetryHistory, WhisperReviewRuntime.isEnabled,
+                  self.history.contains(where: { $0.id == entry.id && $0.whisperAudio == entry.whisperAudio })
+            else { return }
+
+            let result = await WhisperReviewJob().compare(audio: audio, original: entry.text, runtime: runtime)
+            guard !Task.isCancelled, let index = self.history.firstIndex(where: {
+                $0.id == entry.id && $0.whisperAudio == entry.whisperAudio
+            }) else { return }
+            if let result {
+                let currentText = self.history[index].text
+                let comparison = currentText == entry.text ? result
+                    : WhisperComparison.compare(original: currentText, alternative: result.alternative)
+                self.history[index].whisperComparison = comparison.changes.isEmpty ? nil : comparison
+                self.history[index].whisperAudio = nil
+                self.history[index].whisperReviewFailed = nil
+                self.trimHistory(keeping: entry.id)
+                self.saveHistory()
+                try? FileManager.default.removeItem(at: audio)
+            } else {
+                self.history[index].whisperAudio = nil
+                self.history[index].whisperReviewFailed = true
+                self.trimHistory(keeping: entry.id)
+                self.saveHistory()
+                self.diagnostics.error("Local Whisper review returned no result; audio retained")
+            }
+        }
+    }
+
     func clearHistory() {
         guard canRetryHistory else { return }
+        whisperReviewTask?.cancel()
+        let reviewFiles = history.compactMap(\.whisperAudioURL)
         history.removeAll { $0.recoveryFile == nil }
+        saveHistory()
+        for file in reviewFiles { try? FileManager.default.removeItem(at: file) }
+    }
+
+    func applyWhisperSuggestions(id: UUID, original: String, comparison: WhisperComparison, selected: Set<Int>) {
+        guard !selected.isEmpty,
+              let index = history.firstIndex(where: { $0.id == id && $0.text == original && $0.whisperComparison == comparison })
+        else { return }
+        let text = comparison.applying(selected, to: original).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        history[index].text = text
+        let remaining = WhisperComparison.compare(original: text, alternative: comparison.alternative)
+        history[index].whisperComparison = remaining.changes.isEmpty ? nil : remaining
         saveHistory()
     }
 
-    // User corrected a transcript in the history sheet. Update the stored text,
-    // then run a word-level diff to extract candidate aliases for the dictionary.
+    // Explicit edits can provide candidates for the user's dictionary.
     func editHistory(id: UUID, original: String, edited: String) {
         let clean = edited.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
-        if let idx = history.firstIndex(where: { $0.id == id }) {
-            let oldText = history[idx].text
-            history[idx] = HistoryEntry(id: id, text: clean, timestamp: history[idx].timestamp)
+        if let index = history.firstIndex(where: { $0.id == id }) {
+            let oldText = history[index].text
+            history[index].text = clean
+            history[index].whisperComparison = nil
             saveHistory()
             Vocabulary.shared.learnFromEdit(original: oldText, edited: clean)
             log("✏️ История обновлена, кандидаты извлечены")
